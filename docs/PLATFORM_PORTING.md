@@ -4,7 +4,7 @@ Python 版（`main` 分支的 `src/platforms/`）支持 **8 个平台家族、15
 Rust GUI 版已全部接入，并新增 **Huawei CodeArts**（AK/SK 签名，见下文）。
 
 本文件记录各平台的接口细节与实现要点，作为维护依据——改动解析逻辑时先看这里。
-所有内容来自 `main` 分支的 Python 实现，未做改动。
+Python 部分来自 `main` 分支的实现；标注为 Rust 的章节（如 OpenCode Go、Huawei CodeArts）以当前源码为准。
 
 ## 总览
 
