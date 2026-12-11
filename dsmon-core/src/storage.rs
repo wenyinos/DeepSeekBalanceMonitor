@@ -690,46 +690,6 @@ pub fn subscription_usage_since(
     Ok(points)
 }
 
-/// The five-hour and target readings from the same poll, joined on their
-/// timestamp: one `(five-hour used, target used)` pair per poll, oldest first.
-///
-/// The refinement compares each poll's five-hour spending against the target
-/// window's movement, so it needs both windows as they were recorded together.
-/// Only polls that carry both appear.
-pub fn subscription_usage_pairs(
-    account_id: &str,
-    provider: &str,
-    target: &str,
-    days: u64,
-) -> Result<Vec<(f64, f64)>, String> {
-    let conn = open_db()?;
-    let cutoff = time::format_local(Local::now() - ChronoDuration::days(days as i64));
-    let mut stmt = conn
-        .prepare(
-            "SELECT five.used, target.used FROM subscription_history five
-             JOIN subscription_history target
-               ON target.timestamp = five.timestamp
-              AND target.account_id = five.account_id
-              AND target.provider = five.provider
-              AND target.window = ?3
-             WHERE five.account_id = ?1 AND five.provider = ?2
-               AND five.window = '5h' AND five.timestamp >= ?4
-             ORDER BY five.timestamp ASC",
-        )
-        .map_err(|error| error.to_string())?;
-    let rows = stmt
-        .query_map(params![account_id, provider, target, cutoff], |row| {
-            Ok((row.get::<_, f64>(0)?, row.get::<_, f64>(1)?))
-        })
-        .map_err(|error| error.to_string())?;
-
-    let mut pairs = Vec::new();
-    for row in rows {
-        pairs.push(row.map_err(|error| error.to_string())?);
-    }
-    Ok(pairs)
-}
-
 /// Drops subscription readings older than the retention window.
 pub fn prune_subscription_history(retention_days: u64) -> Result<(), String> {
     let conn = open_db()?;
@@ -1464,55 +1424,5 @@ mod tests {
             )
             .expect("the row is there");
         assert_eq!((total, topped, granted), (6.0, 0.0, 6.0));
-    }
-
-    /// The refinement needs both windows from the same poll; a poll that
-    /// recorded only one of them is not half a comparison.
-    #[test]
-    fn pairs_join_windows_from_the_same_poll() {
-        let _in_turn = crate::test_support::database_in_turn();
-        crate::test_support::state_in_a_scratch_directory();
-        remove_history_database();
-
-        save_subscription_usage_at(
-            "opencode_go",
-            "opencode_go",
-            "5h",
-            10.0,
-            100.0,
-            "2026-01-01 10:00:00",
-        )
-        .expect("a five-hour reading");
-        save_subscription_usage_at(
-            "opencode_go",
-            "opencode_go",
-            "weekly",
-            40.0,
-            100.0,
-            "2026-01-01 10:00:00",
-        )
-        .expect("a weekly reading");
-        save_subscription_usage_at(
-            "opencode_go",
-            "opencode_go",
-            "5h",
-            12.5,
-            100.0,
-            "2026-01-01 10:10:00",
-        )
-        .expect("a five-hour reading");
-        save_subscription_usage_at(
-            "opencode_go",
-            "opencode_go",
-            "weekly",
-            41.0,
-            100.0,
-            "2026-01-01 10:11:00",
-        )
-        .expect("a weekly reading");
-
-        let pairs = subscription_usage_pairs("opencode_go", "opencode_go", "weekly", 36500)
-            .expect("the pairs");
-        assert_eq!(pairs, vec![(10.0, 40.0)]);
     }
 }

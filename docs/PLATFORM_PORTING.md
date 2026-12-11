@@ -33,6 +33,20 @@ Rust GUI 版已全部接入，并新增 **Huawei CodeArts**（AK/SK 签名，见
 额度窗口在 Rust 侧统一为 `model::PackageQuota`（窗口名 → `QuotaWindow`），
 窗口名与各自在 `catalog::PlatformMeta::windows` 里声明的一致。
 
+### OpenCode Go
+
+- 首选 Console 自己的 Go 状态接口：`GET https://opencode.ai/console/api/go/status`，
+  `Authorization: Bearer <OpenCode Go API Key>`。API Key 属于一个工作区，不需要 `x-org-id`；
+  用控制台 OAuth 登录时才需要该头。
+- 响应 `product` 为 `go` / `go-plus` / `go-teams`，`access: null` 表示没有有效订阅。
+  `access.meters.fiveHour` / `week` / `month` 各含 `limitMicroCents`、`usedMicroCents`
+  （十进制字符串）与 `resetsAt`；`1 USD = 100,000,000 micro-cents`，百分比 =
+  `usedMicroCents / limitMicroCents × 100`。`month` 没有 `resetsAt` 时用 `access.endsAt`。
+- 这是未公开的内部接口，可能变化；任一失败（网络/HTTP/JSON/无 meters/非 Go 产品）都回退到
+  公开的 `GET https://opencode.ai/zen/go/v1/usage`，原样显示其整数 `percent`，不做本地推算。
+- 该接口返回的 `used`/`cap` 是精确美元值，`QuotaWindow::from_pool` 会保留它们；
+  `subscription_history` 对 OpenCode Go 仍记录百分比，和旧数据保持同一量纲。
+
 ### Huawei CodeArts
 
 - 认证：AK/SK，华为云 `SDK-HMAC-SHA256`；`GET https://snap-access.cn-north-4.myhuaweicloud.com/snap-manager/v1/statistics/plugin`。

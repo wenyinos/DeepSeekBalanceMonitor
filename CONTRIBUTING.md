@@ -1,6 +1,7 @@
 # Contributing
 
-> 本文档描述 v2.0.2 的 Python-Windows 运行时架构与各端约定，供贡献者快速建立基线。
+> 本文档保留 v2.0.2 的 Python-Windows 运行时架构记录，供贡献者了解历史基线；当前 `rust-2.x`
+> 分支为 Rust 2.4.3，实现以 `docs/` 与源码为准，OpenCode Go 精确额度见 §2.2。
 > 权威细节（配置/密钥存储/多平台矩阵/忙时算法）见 `docs/`（索引 `docs/README.md`）；agent 高信号事实见 `AGENTS.md`。
 > 同一功能存在 Python 与 Rust 双实现，修改 API 客户端 / 忙时速率算法 / 告警逻辑时必须同步检查两端。
 
@@ -86,11 +87,22 @@ src/
 
 ### 2.1 余额插值模型（OCGo 周/月剩余精化，`storage.get_refined_remaining(_series)`）
 
+> 本节是 Python 线（v2.0.2）的插值模型。Rust 2.4.3 起已移除本地推算，OpenCode Go 直接读 Console 精确 meters，见 §2.2。
+
 - 目标：把 API 整数周/月剩余%（1% 步长）插值为连续小数（如 70 → 70.43）；日消耗分布为次生
 - **取整语义实证为 round**（区间交集实验排除 floor 5%；绝对重建排除 ceil 0.4%）
 - **池比换算**：5h=$12 / 周=$30 / 月=$60（`window_pools`）；细粒度 5h 实际消耗美元 / 每 1% 粗额平均美元 = 档内消耗进度
 - 模型：`剩余 = 100 − (起步 usage+0.5 + Σ 每行区间真实 5h 消耗$ ÷ 每粗% 平均$)`；**仅按真实消耗推进**（不摊速率），下钳防穿越，**严格因果**（每点只用前驱，新增在线行不影响历史值）；无 5h 消耗行保持平段（真无消耗）
 - 5h 自身取整（自身窗口整数）不作处理；无 `window_pools` 的平台（minimax/glm、command_code 标准条目）回落原始整数
+
+### 2.2 OpenCode Go 精确额度（Rust 2.4.3 起，`platforms/opencode_go.rs`）
+
+- 首选 `GET https://opencode.ai/console/api/go/status`，`Authorization: Bearer <OpenCode Go API Key>`，无需 `x-org-id` 或 Cookie。
+- 响应 `product` 为 `go` / `go-plus` / `go-teams`；`access: null` 表示没有有效订阅。
+- `access.meters.{fiveHour,week,month}` 每项含 `limitMicroCents`、`usedMicroCents`（十进制字符串）与 `resetsAt`；1 USD = 100,000,000 micro-cents，百分比 = `used / limit × 100`，可保留完整小数。月窗口没有 `resetsAt` 时用 `access.endsAt`。
+- 用 `QuotaWindow::from_pool(used, cap, reset)` 保存精确值；OpenCode Go 的历史仍按百分比记录，避免与旧行混用两种量纲。
+- 任一失败（网络/HTTP/JSON/无 meters/非 Go 产品）回退 `GET https://opencode.ai/zen/go/v1/usage`，原样返回其整数 `percent`；**不要恢复 `history::refined_percent` 或任何本地推算**。
+- 该 Console 接口未公开、可能变化；测试用固定 fixture 覆盖 micro-cents → 百分比、`access: null`、非 Go product，改动后必须保留公开接口回退。
 
 ### 3. 管理 Tab `src/manage_frame.py`（合并 API管理+流水）
 

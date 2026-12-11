@@ -1,4 +1,4 @@
-# DeepSeek 余额监控 2.4.2
+# DeepSeek 余额监控 2.4.3
 
 Windows 与 Linux 桌面应用：常驻系统托盘，替您盯着 DeepSeek 账户，以及其他它认识的平台。
 一个纯 Rust 应用、一份界面代码，两个平台共用。
@@ -12,6 +12,10 @@ Windows 上走 D3D12，每个进程常驻约 300 MB 工作集。OpenGL 不可用
 **2.4.2** 增加华为云码道 CodeArts：设置页只填 AK 与 SK，订阅卡显示总积分、基础积分包、
 按需积分包与赠送积分包。请求在本机用 `SDK-HMAC-SHA256` 签名，不依赖本地代理、环境变量
 或额外登录。桌面小工具读取同一份载荷，同样会显示这些积分桶。
+
+**2.4.3** OpenCode Go 改用 Console 自己的 Go 状态接口读取额度：`usedMicroCents` /
+`limitMicroCents` 是精确的微美分值，5 小时、每周、每月百分比都会保留小数。该内部接口不可用时
+直接回退公开接口的整数百分比，不再做本地推算；旧的插值精化模型已移除。
 
 ![概览页与桌面小工具](assets/preview_overview.png)
 
@@ -115,7 +119,7 @@ cargo run -p dsmon-ui --example widget_preview          # 开发时直接开小�
 工具链为 stable。Linux 包在 Debian 12 容器里构建，以保持 glibc 2.36 基线：
 
 ```bash
-packaging/build-packages.sh 2.4.0 arm64 target/release/dsmon2 dist
+packaging/build-packages.sh 2.4.3 arm64 target/release/dsmon2 dist
 ```
 
 本版本的变化见 [CHANGELOG_zh.md](docs/CHANGELOG_zh.md)。

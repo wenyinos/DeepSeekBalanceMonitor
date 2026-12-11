@@ -2,6 +2,17 @@
 
 所有值得记录的变更均记录于此。
 
+## Rust v2.4.3 (2026-12-11)
+
+### 变更
+
+- **OpenCode Go 的额度改为精确读取。** Console 自己的 Go 状态接口
+  （`/console/api/go/status`）返回 `usedMicroCents` 与 `limitMicroCents`，所以 5 小时、
+  每周、每月百分比会保留小数，不再被公开接口的整数百分比抹掉。该接口是未公开的内部接口；
+  一旦失败就回退 `/zen/go/v1/usage`，原样显示它的整数。
+- **旧的本地推算模型已移除。** `history::refined_percent`、它的历史联查以及 monitor 中应用
+  它的处理都已删除；现在不会再在本地估算任何百分比。
+
 ## Rust v2.4.2 (2026-11-24)
 
 ### 新增

@@ -2,6 +2,20 @@
 
 All notable changes to DeepSeek Balance Monitor are documented here.
 
+## Rust v2.4.3 (2026-12-11)
+
+### Changed
+
+- **OpenCode Go's quota is read exactly.** The Console's own Go status endpoint
+  (`/console/api/go/status`) reports `usedMicroCents` and `limitMicroCents`, so
+  the five-hour, weekly and monthly percentages keep their decimal part instead
+  of being rounded to the public endpoint's integer percentages. The endpoint is
+  internal and undocumented; any failure falls back to `/zen/go/v1/usage` and
+  shows its integers unchanged.
+- **The old local refinement model is gone.** `history::refined_percent`, its
+  history join and the monitor pass that applied it are removed; no percentage
+  is estimated locally any more.
+
 ## Rust v2.4.2 (2026-11-24)
 
 ### Added

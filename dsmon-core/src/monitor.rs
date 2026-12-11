@@ -350,12 +350,8 @@ fn poll_once(
     }
 
     let result = gather(config, backoff);
-    let published = result.map(|mut outcome| {
-        // Recorded before anything is refined: the history has to hold what
-        // the endpoint actually said, or the next refinement would compare
-        // a refined figure against a refined one and drift.
+    let published = result.map(|outcome| {
         record_subscription_usage(&outcome.packages, config);
-        refine_coarse_windows(&mut outcome.packages, config);
         let window_rates = package_rates(&outcome.packages, config);
         let today_spend = today_spend(config);
         let monthly_spend = monthly_spend(config);
@@ -778,11 +774,13 @@ fn gather_demo(config: &AppConfig, backoff: &mut Backoff) -> Result<Outcome, Str
     })
 }
 
-/// Logs the monthly allowance of every plan that reports one, so the
-/// subscription page can chart it.
+/// Logs the allowance of every plan that reports one, so the subscription page
+/// can chart it.
 ///
 /// A plan that reports money is recorded in money; one that reports a share is
-/// recorded out of a hundred.
+/// recorded out of a hundred. OpenCode Go is recorded as the share: its Console
+/// meters carry exact dollar pools, but keeping history on one percentage
+/// scale lines the new readings up with those already stored.
 fn record_subscription_usage(
     packages: &std::collections::BTreeMap<String, Subscription<PackageQuota>>,
     config: &AppConfig,
@@ -795,76 +793,23 @@ fn record_subscription_usage(
             continue;
         };
         // Every window a plan reports, not just the monthly one: the
-        // five-hour window is what refines the coarse weekly and monthly
-        // figures ([`history::refined_percent`]), and that join is on the
-        // timestamp, so the whole batch shares one.
+        // subscription chart and the pace both use the full set.
         let timestamp = time::now();
         for window in ["monthly", "weekly", "5h"] {
             let Some(entry) = quota.get(window) else {
                 continue;
             };
-            let (used, cap) = entry.as_recorded_usage();
+            let (used, cap) = if platform == crate::storage::PROVIDER_OPENCODE_GO {
+                (entry.usage_percent, 100.0)
+            } else {
+                entry.as_recorded_usage()
+            };
             if let Err(error) = storage::save_subscription_usage_at(
                 account_id, platform, window, used, cap, &timestamp,
             ) {
                 let _ = storage::log_line(&format!(
                     "usage history write failed for {account_id} {window}: {error}"
                 ));
-            }
-        }
-    }
-}
-
-/// Refines OpenCode Go's coarse windows with the money its five-hour window
-/// reports.
-///
-/// It is the one plan this can be done for: it reports a five-hour window in
-/// percents of a known pool next to whole-percent weekly and monthly windows
-/// whose pools are known too — $12 per five hours, $30 a week, $60 a month
-/// from the earlier build's measurements. A plan without that five-hour
-/// window is left exactly as the endpoint reported it.
-fn refine_coarse_windows(
-    packages: &mut std::collections::BTreeMap<String, Subscription<PackageQuota>>,
-    config: &AppConfig,
-) {
-    use crate::storage::PROVIDER_OPENCODE_GO;
-
-    /// The warm-up window: the model re-establishes its estimate well before
-    /// the latest point it answers for.
-    const HISTORY_DAYS: u64 = 90;
-    /// The five-hour pool, in dollars, that converts its percent readings
-    /// into money.
-    const FIVE_HOUR_POOL: f64 = 12.0;
-
-    let accounts: Vec<String> = crate::accounts::all(config)
-        .filter(|account| account.platform == PROVIDER_OPENCODE_GO)
-        .map(|account| account.id.clone())
-        .collect();
-
-    for account_id in accounts {
-        let Some(Subscription::Loaded(quota)) = packages.get_mut(&account_id) else {
-            continue;
-        };
-
-        for (window, pool) in [("weekly", 30.0), ("monthly", 60.0)] {
-            let Ok(readings) = storage::subscription_usage_pairs(
-                &account_id,
-                PROVIDER_OPENCODE_GO,
-                window,
-                HISTORY_DAYS,
-            ) else {
-                continue;
-            };
-            let Some(refined) = history::refined_percent(&readings, FIVE_HOUR_POOL, pool) else {
-                continue;
-            };
-
-            if let Some(entry) = quota.get(window) {
-                let reset_in_sec = entry.reset_in_sec;
-                quota.insert(
-                    window.to_owned(),
-                    crate::model::QuotaWindow::from_percent(refined, reset_in_sec),
-                );
             }
         }
     }

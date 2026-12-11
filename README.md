@@ -1,4 +1,4 @@
-# DeepSeek Balance Monitor 2.4.2
+# DeepSeek Balance Monitor 2.4.3
 
 A desktop application for Windows and Linux that keeps an eye on your DeepSeek account — and on
 the other providers it knows — from the system tray. One Rust application, one user interface,
@@ -15,6 +15,11 @@ virtual machines).
 subscription card shows the total, basic, on-demand and bonus credit buckets. The request is
 signed locally with `SDK-HMAC-SHA256` — no local proxy, environment variable or separate login
 is involved. The desktop widget reads the same payload, so the same buckets appear there.
+
+**2.4.3** reads OpenCode Go's quota from the Console's own Go status endpoint, which reports exact
+`usedMicroCents` / `limitMicroCents` values, so the five-hour, weekly and monthly percentages keep
+their decimal part. If that internal endpoint is unavailable the public usage endpoint is used
+as-is — its integer percentages, with no local estimation. The old refinement model is gone.
 
 ![Overview and desktop widget](assets/preview_overview.png)
 
@@ -136,7 +141,7 @@ Toolchain: stable. The Linux packages are built in a Debian 12 container so the 
 glibc 2.36 floor:
 
 ```bash
-packaging/build-packages.sh 2.4.0 arm64 target/release/dsmon2 dist
+packaging/build-packages.sh 2.4.3 arm64 target/release/dsmon2 dist
 ```
 
 See [CHANGELOG.md](docs/CHANGELOG.md) for what changed in this version.

@@ -13,7 +13,7 @@
 
 | 1.x 文档位置 | 原文描述 | 2.0 现状 |
 |---|---|---|
-| 抬头（3–5 行） | 「描述 v2.0.2 的 Python-Windows 运行时架构」 | 纯 Rust；版本号 2.4.2（1.x 已到 1.5.0） |
+| 抬头（3–5 行） | 「描述 v2.0.2 的 Python-Windows 运行时架构」 | 纯 Rust；版本号 2.4.3（1.x 已到 1.5.0） |
 | 抬头（5 行） | 「Python 与 Rust 双实现，改 API 客户端/忙时算法/告警逻辑必须同步检查两端」 | **该约定作废**：Python 实现与 `src/` 已整体删除，只剩一套 Rust |
 | 项目状态（7–9 行） | 15 平台、管理页设为首选、并行/单打双查询、双实现 | 15 个平台条目（含 CodeArts）、无「首选」概念、无查询模式开关 |
 | 架构总览（11–47 行） | `src/**` 全树、`integrations/rainmeter_server.py`、`mac/`、`webview/`、依赖方向与循环依赖消解 | 目录已删。现在依赖是单向的：平台入口 → `dsmon-ui` → `dsmon-core`，结构上不可能成环 |
@@ -52,7 +52,7 @@
 
 ## 三、描述与新版行为不同（读 1.x 文档时要注意）
 
-1. **版本号**：1.x 文档写到 v2.0.2（Python 线末版），本分支是 **2.4.2**（新增桌面小工具，
+1. **版本号**：1.x 文档写到 v2.0.2（Python 线末版），本分支是 **2.4.3**（新增桌面小工具，
    详见 `WIDGET.md`）。
 2. **平台清单**：15 个（含 `command_code_goat`）→ **15 个**（不含 goat，新增 CodeArts）；
    以 `catalog.rs` 的 `PLATFORMS` 为准。
@@ -84,7 +84,7 @@
 
 | 条目 | 状态 |
 |---|---|
-| 4.1 OCGo 周/月剩余精化 | **已做**（`history::refined_percent` + 历史表新增 `window` 列） |
+| 4.1 OCGo 周/月剩余精化 | **已由 Console 精确接口取代**（2.4.3：`/console/api/go/status` 的 micro-cents；本地 `refined_percent` 已删除） |
 | 4.2 MiniMax TLS 重试 | **已做**（三次重试 + `Connection: close`；被拒的密钥不重试） |
 | 4.3 MiniMax 服务状态页 | **已做**（`platforms/minimax::fetch_status`，照 1.x 读 status.minimax.io 的 LLM 组件；余额页第三卡显示，认不出报 unknown） |
 | 4.4 峰谷时提醒 | **已做**（`time::is_off_peak_at`，默认开，设置页可关） |
@@ -98,8 +98,11 @@ FlashDuty 自己的 `Open API` 组件，于是状态恒为「正常」；现在�
 最严重会把早已解决的故障报成正在发生。该地址还要求 TLS 握手把后量子混合组 `X25519MLKEM768` 排在第一
 位，所以本版的 TLS provider 是手动选的（`platforms::http_client`），细节见 `AGENTS.md`。
 
-### 4.1 OCGo 周/月剩余精化 —— 建议：补（中）
+### 4.1 OCGo 周/月剩余精化 —— 已由 2.4.3 Console meters 取代
 
+- **2.4.3 更新**：不再使用本地插值。`platforms/opencode_go.rs` 优先读取 Console
+  `GET /console/api/go/status` 的 `usedMicroCents` / `limitMicroCents`，失败时回退公开
+  `/zen/go/v1/usage` 的整数百分比；`history::refined_percent` 已删除。以下为 1.x 历史实现，供了解。
 - **1.x 行为**：API 的周/月剩余是整数百分比（1% 步长），1.x 用 5h 窗口的真实消耗把它插值成
   连续小数（如 70 → 70.43）。取整语义经实验确认为 **round**；池比 5h=$12 / 周=$30 / 月=$60；
   模型为「剩余 = 100 − (起步 usage+0.5 + Σ 每行区间真实 5h 消耗$ ÷ 每粗% 平均$)」，
@@ -163,7 +166,7 @@ FlashDuty 自己的 `Open API` 组件，于是状态恒为「正常」；现在�
 ## 五、建议的处理顺序
 
 1. **4.2 MiniMax 重试**（小、纯健壮性，顺手就做）
-2. **4.1 OCGo 插值精化**（中等、1.x 的核心展示特性，用户能直接看出差别）
+2. **4.1 OCGo 插值精化**（已被 2.4.3 的精确 Console meters 取代，无需再做）
 3. **4.4 / 4.5 两类提醒**（小，但需要产品口径：是否要更多告警类型）
 4. **4.3 MiniMax 状态页**（需要先决定非 DeepSeek 状态页怎么放）
 5. 4.6 已做（多账户）；4.7 只剩时段分布图，等需求

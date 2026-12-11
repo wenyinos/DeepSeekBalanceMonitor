@@ -477,77 +477,14 @@ pub fn window_day_spend(points: &[SubscriptionPoint]) -> f64 {
 /// month.
 /// A quota percentage as the interface writes it.
 ///
-/// Most windows arrive as whole percents and stay whole; OpenCode Go's coarse
-/// ones are refined into decimals from the money that was spent
-/// ([`refined_percent`]), and printing those as whole numbers would throw away
-/// exactly what the refinement is for.
+/// Whole percents stay whole; an exact Console meter can carry a decimal part,
+/// which is shown to two places instead of being rounded away.
 pub fn format_percent(value: f64) -> String {
     if (value - value.round()).abs() < 0.005 {
         format!("{value:.0}%")
     } else {
         format!("{value:.2}%")
     }
-}
-
-/// Where between two whole percents a coarse window really is, refined by the
-/// money the five-hour window spent — the model the earlier build settled on
-/// after measuring it.
-///
-/// The endpoint reports the weekly and monthly windows as whole percents that
-/// are ROUNDED (the true usage lies within obs±0.5), and the five-hour window
-/// as percents of its own pool. The pools are known — $12 per five hours, $30
-/// a week, $60 a month — so the money the five-hour window burned between two
-/// polls is a fixed share of the target window, and it places the estimate
-/// inside the band the rounded observation allows. The band is trimmed by
-/// 0.06 so a display that keeps one or two decimals never rounds across a
-/// half boundary.
-///
-/// `readings` are `(five-hour used, target used)` pairs, one per poll,
-/// oldest first. Strictly causal: only real spending moves the estimate, only
-/// forward, and a window reset (the target reading drops) re-anchors it at
-/// the rounded observation.
-pub fn refined_percent(readings: &[(f64, f64)], five_pool: f64, target_pool: f64) -> Option<f64> {
-    /// Keeps a refined value off the exact half boundary.
-    const DISPLAY_MARGIN: f64 = 0.06;
-
-    let first = readings.first()?;
-    if target_pool <= 0.0 {
-        return Some(first.1);
-    }
-
-    // The continuous usage estimate. Each point moves only inside its own
-    // observation's band, which is what keeps every refined figure consistent
-    // with the rounded integer the endpoint reported.
-    let mut estimate = first.1;
-    for pair in readings.windows(2) {
-        let (five_before, obs_before) = pair[0];
-        let (five_now, obs) = pair[1];
-
-        if obs < obs_before {
-            // A reset: the window fell back to a new cycle, so re-anchor at
-            // the rounded observation.
-            estimate = obs;
-            continue;
-        }
-
-        // Only real five-hour spend in this interval advances the estimate —
-        // never smear a rate over every row, which overshoots the observed
-        // total. The known pool ratio converts points to money exactly.
-        if five_now > five_before && five_pool > 0.0 {
-            let spent = (five_now - five_before) / 100.0 * five_pool;
-            estimate += spent * 100.0 / target_pool;
-        }
-        // Round semantics: the estimate stays inside (obs-0.5, obs+0.5). The
-        // lower bound rescues it when the coarse observation stepped up (the
-        // endpoint saw a new rounded integer, so usage must be inside its
-        // band); the upper bound keeps the line from claiming more
-        // consumption than the observed integer allows.
-        estimate = estimate.clamp(obs - 0.5 + DISPLAY_MARGIN, obs + 0.5 - DISPLAY_MARGIN);
-    }
-
-    // Two decimals, the format the interface shows.
-    let remaining = ((100.0 - estimate).clamp(0.0, 100.0) * 100.0).round() / 100.0;
-    Some(100.0 - remaining)
 }
 
 pub fn cycle_start(today: NaiveDate, billing_day: u8) -> NaiveDate {
@@ -960,120 +897,14 @@ mod tests {
         assert!(csv.ends_with('\n'));
     }
 
-    /// One poll's `(five-hour used, target used)` reading.
-    fn reading(five_hour: f64, target: f64) -> (f64, f64) {
-        (five_hour, target)
-    }
-
-    /// Refines every prefix of the series — what the running model sees at
-    /// each point — and returns the figures.
-    fn refined_prefixes(readings: &[(f64, f64)], five_pool: f64, target_pool: f64) -> Vec<f64> {
-        (1..=readings.len())
-            .map(|end| refined_percent(&readings[..end], five_pool, target_pool).expect("a figure"))
-            .collect()
-    }
-
     #[test]
     fn a_percent_keeps_decimals_only_when_it_has_some() {
         assert_eq!(format_percent(86.0), "86%");
         assert_eq!(format_percent(100.0), "100%");
         assert_eq!(format_percent(0.0), "0%");
 
-        // What the refinement produces, and what the previous build showed.
+        // What the Console meters can produce, and what the interface shows.
         assert_eq!(format_percent(70.428), "70.43%");
         assert_eq!(format_percent(41.5), "41.50%");
-    }
-
-    #[test]
-    fn a_window_with_no_history_has_no_figure() {
-        assert_eq!(refined_percent(&[], 12.0, 30.0), None);
-    }
-
-    #[test]
-    fn nothing_spent_keeps_the_observation() {
-        let readings = [
-            reading(30.0, 41.0),
-            reading(30.0, 41.0),
-            reading(30.0, 41.0),
-        ];
-
-        assert_eq!(refined_percent(&readings, 12.0, 30.0), Some(41.0));
-    }
-
-    #[test]
-    fn spending_inside_the_band_refines_it() {
-        // The weekly window sits at 41; the five-hour window reports in
-        // percents of its $12 pool, and 2.5 points of it are $0.30 — a whole
-        // point of the $30 weekly pool. The rounded observation only allows
-        // half a point, so the estimate stops at 41.44.
-        let readings = [reading(30.0, 41.0), reading(32.5, 41.0)];
-
-        let refined = refined_percent(&readings, 12.0, 30.0).expect("a figure");
-        assert!((refined - 41.44).abs() < 0.000_001, "{refined}");
-    }
-
-    #[test]
-    fn a_step_is_never_refined_past_its_band() {
-        // $30 spent would be a hundred points; the rounded observation caps
-        // the estimate at 41.44 regardless.
-        let readings = [reading(0.0, 41.0), reading(100.0, 41.0)];
-
-        let refined = refined_percent(&readings, 12.0, 30.0).expect("a figure");
-        assert!((refined - 41.44).abs() < 0.000_001, "{refined}");
-    }
-
-    #[test]
-    fn a_month_is_refined_with_its_own_pool() {
-        // The monthly pool is $60, so the same $0.30 is half a point — past
-        // the band's edge, so it stops at 70.44.
-        let readings = [reading(0.0, 70.0), reading(2.5, 70.0)];
-
-        let refined = refined_percent(&readings, 12.0, 60.0).expect("a figure");
-        assert!((refined - 70.44).abs() < 0.000_001, "{refined}");
-    }
-
-    #[test]
-    fn a_reset_re_anchors_the_estimate() {
-        // The target drops: a new cycle starts at the rounded observation.
-        let readings = [reading(0.0, 80.0), reading(10.0, 2.0), reading(12.5, 2.0)];
-
-        let refined = refined_percent(&readings, 12.0, 30.0).expect("a figure");
-        assert!((refined - 2.44).abs() < 0.000_001, "{refined}");
-    }
-
-    #[test]
-    fn a_five_hour_reset_steps_the_estimate_up() {
-        // The five-hour window reset (its reading fell), so nothing was
-        // spent; the observation stepped up, and the band's lower bound
-        // rescues the estimate.
-        let readings = [reading(43.0, 34.0), reading(5.0, 35.0)];
-
-        let refined = refined_percent(&readings, 12.0, 30.0).expect("a figure");
-        assert!((refined - 34.56).abs() < 0.000_001, "{refined}");
-    }
-
-    /// The regression the model was measured for: with spend in between and a
-    /// five-hour reset boundary, every refined point stays within half a point
-    /// of its own rounded observation.
-    #[test]
-    fn every_point_stays_inside_the_round_band() {
-        let readings = [
-            reading(30.0, 33.0),
-            reading(32.0, 33.0),
-            reading(35.0, 34.0),
-            reading(41.0, 34.0),
-            reading(43.0, 34.0),
-            reading(5.0, 35.0),
-            reading(10.0, 36.0),
-        ];
-
-        for (index, refined) in refined_prefixes(&readings, 12.0, 60.0).iter().enumerate() {
-            let obs = readings[index].1;
-            assert!(
-                (refined - obs).abs() <= 0.5,
-                "prefix {}: refined {refined} vs observation {obs}",
-                index + 1
-            );
-        }
     }
 }
