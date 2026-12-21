@@ -49,6 +49,7 @@ impl Program {
     }
 
     /// The name the entry shows.
+    #[allow(dead_code)]
     fn display_name(self) -> &'static str {
         match self {
             Program::Application => crate::APP_NAME,
@@ -57,6 +58,7 @@ impl Program {
     }
 
     /// What the entry says it does.
+    #[allow(dead_code)]
     fn comment(self) -> &'static str {
         match self {
             Program::Application => "Shows the account balance in the tray",
@@ -297,8 +299,10 @@ mod windows_impl {
         }
 
         let units: Vec<u16> = buffer
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
             .take_while(|unit| *unit != 0)
             .collect();
         Some(String::from_utf16_lossy(&units))

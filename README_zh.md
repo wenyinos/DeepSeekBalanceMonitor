@@ -1,4 +1,4 @@
-# DeepSeek 余额监控 2.4.5
+# DeepSeek 余额监控 2.4.6
 
 Windows 与 Linux 桌面应用：常驻系统托盘，替您盯着 DeepSeek 账户，以及其他它认识的平台。
 一个纯 Rust 应用、一份界面代码，两个平台共用。
@@ -20,6 +20,9 @@ Windows 上走 D3D12，每个进程常驻约 300 MB 工作集。OpenGL 不可用
 **2.4.5** 是一次完整的可靠性与信息密度改进：按账户隔离的消耗历史、原子配置写入、更安全的
 备份/恢复、带响应大小上限的 HTTP 客户端复用、5 周活动热力图、每窗口单行的紧凑小工具排版，
 以及更严格的 CI 门禁。主程序与桌面小工具继续共用同一份载荷与文案。
+
+**2.4.6** 完成后续工程收尾：网络轮询最多 4 路并行，快照带 `revision` 用于唤醒界面并门控托盘/
+告警；`storage`、`widget`、`app`、`notify` 大文件按职责拆分；CI 恢复 fmt + clippy 零警告门禁。
 
 ![概览页与桌面小工具](assets/preview_overview.png)
 
@@ -123,7 +126,7 @@ cargo run -p dsmon-ui --example widget_preview          # 开发时直接开小�
 工具链为 stable。Linux 包在 Debian 12 容器里构建，以保持 glibc 2.36 基线：
 
 ```bash
-packaging/build-packages.sh 2.4.5 arm64 target/release/dsmon2 dist
+packaging/build-packages.sh 2.4.6 arm64 target/release/dsmon2 dist
 ```
 
 本版本的变化见 [CHANGELOG_zh.md](docs/CHANGELOG_zh.md)。

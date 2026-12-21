@@ -220,7 +220,7 @@ fn parse_status_page(html: &str) -> String {
             ("under maintenance", "maintenance"),
         ] {
             if let Some(at) = rest.find(word) {
-                if earliest.map_or(true, |(position, _)| at < position) {
+                if earliest.is_none_or(|(position, _)| at < position) {
                     earliest = Some((at, indicator));
                 }
             }

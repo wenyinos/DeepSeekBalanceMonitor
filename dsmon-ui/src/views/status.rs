@@ -11,6 +11,7 @@ use egui::{FontId, RichText};
 
 use super::{card, history, status_color, status_dot, View};
 use crate::fonts::DIGITS_FAMILY;
+use crate::notify::format::format_busy_hours;
 
 /// What the page asks the application to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +25,7 @@ pub enum Action {
 }
 
 /// Draws the page.
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut egui::Ui,
     view: &View<'_>,
@@ -427,17 +429,4 @@ fn health_card(ui: &mut egui::Ui, view: &View<'_>, snapshot: &Snapshot) {
             );
         });
     });
-}
-
-pub(crate) fn format_busy_hours(hours: f64) -> String {
-    if !hours.is_finite() || hours <= 0.0 {
-        return "--".to_owned();
-    }
-    let days = (hours / 24.0).floor();
-    let remainder = (hours % 24.0).floor();
-    if days > 0.0 {
-        format!("{days:.0}d {remainder:.0}h")
-    } else {
-        format!("{remainder:.0}h")
-    }
 }

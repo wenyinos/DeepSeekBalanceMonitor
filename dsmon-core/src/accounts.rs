@@ -123,7 +123,7 @@ pub fn find<'a>(config: &'a AppConfig, id: &str) -> Option<&'a AccountConfig> {
 }
 
 /// The account's name, falling back to the platform's display name.
-pub fn label<'a>(config: &'a AppConfig, id: &str) -> String {
+pub fn label(config: &AppConfig, id: &str) -> String {
     find(config, id)
         .map(|account| {
             if account.name.trim().is_empty() {

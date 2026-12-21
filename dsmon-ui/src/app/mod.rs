@@ -116,6 +116,9 @@ struct App {
     /// When the stored widget setting was last read back, so the tray entry
     /// follows a change the widget made to it.
     widget_checked: std::time::Instant,
+    /// Snapshot revision the tray and alert pass last ran for. A forced change
+    /// (settings saved) sets this to `u64::MAX` so the next frame republishes.
+    last_snapshot_revision: u64,
 }
 
 impl App {
@@ -179,6 +182,8 @@ impl App {
         }
 
         let monitor = Monitor::start(config.clone());
+        let repaint_ctx = cc.egui_ctx.clone();
+        monitor.set_wakeup(std::sync::Arc::new(move || repaint_ctx.request_repaint()));
 
         // The desktop widget reads everything it draws from here. A port that
         // cannot be taken is written to the log and the application carries on
@@ -243,9 +248,11 @@ impl App {
             .first()
             .map(|account| account.id.clone())
             .unwrap_or_else(|| dsmon_core::storage::KEY_DEEPSEEK.to_owned());
-        let mut history = views::history::State::default();
-        history.platform = first_platform.clone();
-        history.account = first_account;
+        let history = views::history::State {
+            platform: first_platform.clone(),
+            account: first_account,
+            ..views::history::State::default()
+        };
         let start_page = if configured.is_empty() {
             Page::Settings
         } else {
@@ -267,6 +274,7 @@ impl App {
             _instance: instance,
             alerts: crate::notify::Watch::default(),
             widget_checked: std::time::Instant::now(),
+            last_snapshot_revision: u64::MAX,
             hide_at_start: starts_minimized()
                 .then(|| std::time::Instant::now() + std::time::Duration::from_secs(15)),
             quitting: false,
@@ -276,302 +284,11 @@ impl App {
         app.announce_start_up();
         app
     }
+}
 
-    /// Reloads the records for the current filters and the balance page on
-    /// screen, since each provider keeps its own history.
-    fn reload_history(&mut self) {
-        self.history.platform = match &self.page {
-            Page::Balance(key) => key.clone(),
-            _ => dsmon_core::storage::KEY_DEEPSEEK.to_owned(),
-        };
-        let accounts = dsmon_core::accounts::of_platform(&self.config, &self.history.platform);
-        let accounts: Vec<_> = accounts.collect();
-        if !accounts
-            .iter()
-            .any(|account| account.id == self.history.account)
-        {
-            self.history.account = accounts
-                .first()
-                .map(|account| account.id.clone())
-                .unwrap_or_default();
-        }
+include!("actions.rs");
 
-        let days = self.history.days;
-        let currency = self.history.currency.clone();
-        self.history.currencies =
-            storage::history_currencies(&self.history.account, days).unwrap_or_default();
-        self.history.records =
-            storage::history_records(&self.history.account, days, currency.as_deref(), 5000)
-                .unwrap_or_default();
-    }
-
-    /// Stores whatever the key fields hold. Blank fields are left alone.
-    /// Returns false when a write fails, with the reason in the notice.
-    fn store_keys(&mut self) -> bool {
-        let mut failure = None;
-        let draft_ids: std::collections::BTreeSet<String> = self
-            .settings
-            .draft
-            .accounts
-            .iter()
-            .map(|account| account.id.clone())
-            .collect();
-        for (platform, value) in &self.settings.keys {
-            if !draft_ids.contains(platform) {
-                continue;
-            }
-            match storage::classify_key_input(value) {
-                storage::KeyInput::Keep => continue,
-                storage::KeyInput::Clear => {
-                    if let Err(error) = storage::delete_secret(platform) {
-                        failure = Some(error);
-                        break;
-                    }
-                }
-                storage::KeyInput::Set(secret) => {
-                    // CodeArts signs with an AK/SK pair; a half-filled form is
-                    // not a key this application can use.
-                    if self
-                        .settings
-                        .draft
-                        .accounts
-                        .iter()
-                        .any(|account| account.id == *platform && account.platform == "codearts")
-                    {
-                        if let Err(error) =
-                            dsmon_core::platforms::codearts::split_credentials(secret)
-                        {
-                            failure = Some(error);
-                            break;
-                        }
-                    }
-                    // The same key under two names would be the same account
-                    // polled twice and two histories for one balance.
-                    if let Some(other) = self.settings.draft.accounts.iter().find(|account| {
-                        account.id != *platform
-                            && matches!(
-                                storage::read_secret(&account.id),
-                                Ok(Some(existing)) if existing == secret
-                            )
-                    }) {
-                        failure = Some(format!(
-                            "{} {}",
-                            tr(&self.config.ui_language, "duplicate_key"),
-                            other.label()
-                        ));
-                        break;
-                    }
-                    if let Err(error) = storage::store_secret(platform, secret) {
-                        failure = Some(error);
-                        break;
-                    }
-                }
-            }
-        }
-
-        match failure {
-            Some(error) => {
-                self.settings.notice = Some(error);
-                false
-            }
-            None => true,
-        }
-    }
-
-    /// Saves the keys and the account list from the credentials card.
-    fn save_keys(&mut self) {
-        let previous = self.config.accounts.clone();
-        if !self.store_keys() {
-            return;
-        }
-        self.forget_removed_accounts(&previous);
-
-        self.config.accounts = self.settings.draft.accounts.clone();
-        if let Err(error) = self.config.save() {
-            self.settings.notice = Some(error);
-            return;
-        }
-
-        self.settings.configured = configured_platforms(&self.config);
-        self.settings.refresh_stored();
-        self.configured = self.settings.configured.clone();
-        self.stored_accounts = stored_accounts(&self.config);
-        self.settings.keys.clear();
-        self.settings.codearts_keys.clear();
-        self.settings.pending_clear = false;
-        self.settings.pending_clear_save = false;
-
-        let lang = self.config.ui_language.clone();
-        self.settings.notice = Some(tr(&lang, "og_credentials_saved").to_owned());
-        self.settle_page_after_account_change();
-        self.subscriptions.reload(&self.config.accounts);
-        self.reload_history();
-        self.monitor.refresh();
-    }
-
-    /// A page whose platform lost its last account would draw nothing.
-    fn settle_page_after_account_change(&mut self) {
-        if let Page::Balance(platform) = &self.page {
-            if !self.configured.contains(platform) {
-                self.page = if self.configured.is_empty() {
-                    Page::Settings
-                } else {
-                    Page::Overview
-                };
-            }
-        }
-    }
-
-    /// Deletes the secrets of accounts that are no longer in the list.
-    fn forget_removed_accounts(&self, previous: &[dsmon_core::config::AccountConfig]) {
-        for account in previous {
-            if !self
-                .settings
-                .draft
-                .accounts
-                .iter()
-                .any(|kept| kept.id == account.id)
-            {
-                let _ = storage::delete_secret(&account.id);
-            }
-        }
-    }
-
-    /// Persists the settings draft, including any newly entered keys.
-    fn save_settings(&mut self, ctx: &egui::Context) {
-        let previous = self.config.accounts.clone();
-        let draft = self.settings.draft.clone();
-
-        if !self.store_keys() {
-            return;
-        }
-        self.forget_removed_accounts(&previous);
-        if let Err(error) = draft.save() {
-            self.settings.notice = Some(error);
-            return;
-        }
-
-        let language_changed = self.config.ui_language != draft.ui_language;
-        let auto_start_changed = self.config.auto_start != draft.auto_start;
-        self.config = draft;
-        self.configured = configured_platforms(&self.config);
-        self.settings.configured = self.configured.clone();
-        self.stored_accounts = stored_accounts(&self.config);
-        if auto_start_changed {
-            self.apply_auto_start();
-        }
-        apply_theme(ctx, &self.config);
-        let lang = self.config.ui_language.clone();
-        if language_changed {
-            self.tray.set_language(&lang);
-        }
-        // A page whose platform lost its last account would draw nothing.
-        self.settle_page_after_account_change();
-        self.settings.reset(self.config.clone());
-        self.settings.notice = Some(tr(&lang, "og_credentials_saved").to_owned());
-        self.subscriptions.reload(&self.config.accounts);
-        self.reload_history();
-        self.monitor.refresh();
-    }
-
-    /// Everything that has been asked of the application since the last frame.
-    fn take_commands(&self) -> Vec<crate::tray::Command> {
-        match self.commands.lock() {
-            Ok(mut queue) => std::mem::take(&mut *queue),
-            Err(_) => Vec::new(),
-        }
-    }
-
-    /// Acts on whatever the user picked in the tray menu.
-    fn drain_tray_commands(&mut self, ctx: &egui::Context) {
-        use crate::tray::Command;
-
-        for command in self.take_commands() {
-            match command {
-                Command::ShowBalance => {
-                    let lang = self.config.ui_language.clone();
-                    crate::notify::send(crate::notify::balance_message(
-                        &self.monitor.snapshot(),
-                        &self.config,
-                        &lang,
-                    ));
-                }
-                Command::OpenWindow => show_window(ctx),
-                Command::Refresh => self.monitor.refresh(),
-                Command::OpenSettings => {
-                    self.page = Page::Settings;
-                    show_window(ctx);
-                }
-                Command::ToggleWidget => self.toggle_widget(),
-                Command::Quit => {
-                    self.quitting = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-            }
-        }
-    }
-
-    /// Brings the desktop widget up or down for good.
-    ///
-    /// Only the setting and the start are done here: hiding is the widget's own
-    /// business, since it is the process that has to end — it reads the same
-    /// file and closes itself.
-    fn toggle_widget(&mut self) {
-        self.config.widget_enabled = !self.config.widget_enabled;
-        self.settings.draft.widget_enabled = self.config.widget_enabled;
-        if let Err(error) = self.config.save() {
-            let _ = storage::log_line(&format!("The configuration could not be written: {error}"));
-        }
-
-        if self.config.widget_enabled {
-            if let Err(error) = crate::widget::start_process() {
-                let _ =
-                    storage::log_line(&format!("The desktop widget could not be started: {error}"));
-            }
-        }
-        self.tray.set_widget(self.config.widget_enabled);
-    }
-
-    /// A second launch cannot raise a window that belongs to this process, so
-    /// it asks; showing the window is the whole of what it can ask for.
-    fn drain_instance_requests(&self, ctx: &egui::Context) {
-        let asked = match self.requests.lock() {
-            Ok(mut queue) => std::mem::take(&mut *queue),
-            Err(_) => Vec::new(),
-        };
-        if asked.contains(&crate::instance::Request::Show) {
-            show_window(ctx);
-        }
-    }
-
-    /// The widget's own close button writes the setting the tray entry shows,
-    /// so that entry follows the file rather than only what this process
-    /// remembers. Read on a timer: the file is small, but it is not free.
-    fn follow_widget_setting(&mut self) {
-        const EVERY: std::time::Duration = std::time::Duration::from_secs(2);
-        if self.widget_checked.elapsed() < EVERY {
-            return;
-        }
-        self.widget_checked = std::time::Instant::now();
-
-        let stored = AppConfig::load().widget_enabled;
-        if stored != self.config.widget_enabled {
-            self.config.widget_enabled = stored;
-            self.settings.draft.widget_enabled = stored;
-            self.tray.set_widget(stored);
-        }
-    }
-
-    /// Flips the interface between the light and the dark scheme and remembers
-    /// the choice. The sidebar button is the only way in.
-    fn toggle_scheme(&mut self, ctx: &egui::Context) {
-        let mode = theme::toggled(ctx.theme());
-        theme::set_mode(ctx, mode);
-        self.config.ui_theme = theme::mode_to_config(mode).to_owned();
-        self.settings.draft.ui_theme = self.config.ui_theme.clone();
-        let _ = self.config.save();
-    }
-
+impl App {
     /// Closing the window puts it out of the way and leaves the application
     /// running; only the tray's quit entry ends it.
     fn hide_on_close(&self, ctx: &egui::Context) {
@@ -740,13 +457,15 @@ impl eframe::App for App {
         self.drain_tray_commands(ctx);
         self.drain_instance_requests(ctx);
         self.follow_widget_setting();
-        self.tray.publish(
-            &crate::tray::status(&snapshot, &self.config, &lang),
-            &icon_theme(&self.config),
-        );
-
-        for message in self.alerts.judge(&snapshot, &self.config, &lang) {
-            crate::notify::send(message);
+        if snapshot.revision != self.last_snapshot_revision {
+            self.last_snapshot_revision = snapshot.revision;
+            self.tray.publish(
+                &crate::tray::status(&snapshot, &self.config, &lang),
+                &icon_theme(&self.config),
+            );
+            for message in self.alerts.judge(&snapshot, &self.config, &lang) {
+                crate::notify::send(message);
+            }
         }
 
         // A start asked for by the session stays out of the way — but only once
@@ -1179,94 +898,4 @@ fn show_window(ctx: &egui::Context) {
     }
 }
 
-/// Whether this platform lets a window disappear and be brought back.
-///
-/// Wayland leaves that to the compositor: winit's backend ignores a request to
-/// hide a surface, refuses to unminimize one, and its focus request does
-/// nothing, so a close there has to minimize instead and the window comes back
-/// from the task bar.
-fn window_can_hide() -> bool {
-    #[cfg(unix)]
-    {
-        std::env::var_os("WAYLAND_DISPLAY").is_none()
-    }
-
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
-
-/// Whether the session asked for a start without the window: the entry written
-/// for starting at login passes `--minimized`.
-fn starts_minimized() -> bool {
-    std::env::args().any(|argument| argument == "--minimized")
-}
-
-/// Starts through XWayland rather than on Wayland itself.
-///
-/// Closing the window to the tray is the point of this application, and Wayland
-/// will not let a window be hidden — a hidden window cannot be brought back
-/// either, since it is the compositor that owns both. Under X11 both work, so
-/// the session is asked for X11 whenever it offers one: winit picks Wayland the
-/// moment a session advertises it, which leaves clearing the variable as the
-/// only way to say otherwise.
-///
-/// A session with no X display at all keeps its native Wayland window, and
-/// `DSMON_NATIVE_WAYLAND=1` asks for that on purpose.
-#[cfg(target_os = "linux")]
-pub(crate) fn prefer_x11() {
-    if std::env::var("DSMON_NATIVE_WAYLAND")
-        .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
-    {
-        return;
-    }
-    if std::env::var_os("DISPLAY").is_none() {
-        return;
-    }
-
-    std::env::remove_var("WAYLAND_DISPLAY");
-    let _ = dsmon_core::storage::log_line(
-        "Opening the window through XWayland, which can hide it to the tray.",
-    );
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn prefer_x11() {}
-
-/// Hands a URL to the desktop.
-fn open_url(url: &str) {
-    #[cfg(target_os = "linux")]
-    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
-
-    #[cfg(windows)]
-    {
-        // `cmd /C start` flashes a console window and would happily interpret
-        // a URL as a command; the shell API opens the default browser and is
-        // restricted here to https links.
-        if !url.starts_with("https://") {
-            let _ =
-                dsmon_core::storage::log_line(&format!("Refusing to open a non-https link: {url}"));
-            return;
-        }
-        use std::os::windows::ffi::OsStrExt;
-        let wide = |text: &str| -> Vec<u16> {
-            std::ffi::OsStr::new(text)
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect()
-        };
-        let operation = wide("open");
-        let file = wide(url);
-        unsafe {
-            windows_sys::Win32::UI::Shell::ShellExecuteW(
-                std::ptr::null_mut(),
-                operation.as_ptr(),
-                file.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                1,
-            );
-        }
-    }
-}
+include!("platform.rs");

@@ -165,6 +165,7 @@ pub fn show(
 ///
 /// `height` is the page's one card height, set as both the floor and the
 /// ceiling so a plan with two windows keeps the same shape as one with three.
+#[allow(clippy::too_many_arguments)]
 fn plan_card(
     ui: &mut egui::Ui,
     view: &View<'_>,

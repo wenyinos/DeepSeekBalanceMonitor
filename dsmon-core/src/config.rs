@@ -636,19 +636,18 @@ fn write_config(config: &AppConfig) -> Result<(), String> {
 
 #[cfg(windows)]
 fn rename_into_place(temporary: &std::path::Path, path: &std::path::Path) -> std::io::Result<()> {
-    let mut last = None;
-    match std::fs::rename(temporary, path) {
+    let mut last = match std::fs::rename(temporary, path) {
         Ok(()) => return Ok(()),
-        Err(error) => last = Some(error),
-    }
+        Err(error) => error,
+    };
     for _ in 0..5 {
         std::thread::sleep(std::time::Duration::from_millis(15));
         match std::fs::rename(temporary, path) {
             Ok(()) => return Ok(()),
-            Err(error) => last = Some(error),
+            Err(error) => last = error,
         }
     }
-    Err(last.unwrap_or_else(|| std::io::Error::other("the rename failed")))
+    Err(last)
 }
 
 #[cfg(not(windows))]
@@ -707,11 +706,13 @@ mod tests {
 
     #[test]
     fn round_trips_through_json() {
-        let mut config = AppConfig::default();
-        config.widget_enabled = true;
-        config.widget_pos = Some([120.0, 80.0]);
-        config.window_size = Some([960.0, 620.0]);
-        config.widget_window_size = Some([380.0, 600.0]);
+        let config = AppConfig {
+            widget_enabled: true,
+            widget_pos: Some([120.0, 80.0]),
+            window_size: Some([960.0, 620.0]),
+            widget_window_size: Some([380.0, 600.0]),
+            ..AppConfig::default()
+        };
         let text = serde_json::to_string(&config).unwrap();
         assert_eq!(parse(&text), config);
     }
@@ -748,12 +749,14 @@ mod tests {
     /// it aside, which would throw the settings away.
     #[test]
     fn saving_leaves_a_whole_file_and_no_leftovers() {
-        let _guard = crate::test_support::state_in_a_scratch_directory();
+        crate::test_support::state_in_a_scratch_directory();
         let dir = paths::config_dir();
 
-        let mut config = AppConfig::default();
-        config.interval_minutes = 42;
-        config.widget_opacity = 0.25;
+        let config = AppConfig {
+            interval_minutes: 42,
+            widget_opacity: 0.25,
+            ..AppConfig::default()
+        };
         config.save().expect("the configuration is written");
 
         assert_eq!(AppConfig::load().interval_minutes, 42);

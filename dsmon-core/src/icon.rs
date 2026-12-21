@@ -101,7 +101,7 @@ const BADGE: [u8; 3] = [0x5e, 0xe0, 0xc8];
 /// StatusNotifierItem carries.
 pub fn argb32(rgba: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(rgba.len());
-    for pixel in rgba.chunks_exact(4) {
+    for pixel in rgba.as_chunks::<4>().0 {
         out.extend_from_slice(&[pixel[3], pixel[0], pixel[1], pixel[2]]);
     }
     out
@@ -236,11 +236,11 @@ fn draw_label(buffer: &mut [u8], size: u32, label: &str, foreground: [u8; 3]) {
     let width_budget = size as f32 * 0.90;
     let height_budget = size as f32 * 0.78;
     let probe = PxScale::from(size as f32 * 0.6);
-    let (probe_width, probe_ascent, probe_descent) = measure(&font, probe, label);
+    let (probe_width, probe_ascent, probe_descent) = measure(font, probe, label);
     let factor = (width_budget / probe_width.max(1e-6))
         .min(height_budget / (probe_ascent - probe_descent).max(1e-6));
     let scale = PxScale::from(probe.x * factor);
-    let (width, ascent, descent) = measure(&font, scale, label);
+    let (width, ascent, descent) = measure(font, scale, label);
     let scaled = font.as_scaled(scale);
 
     let origin_x = (size as f32 - width) / 2.0;
@@ -527,7 +527,9 @@ mod tests {
             // of it rather than being an empty bitmap.
             let painted = icon
                 .rgba
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .filter(|pixel| pixel[3] > 0)
                 .count();
             assert!(

@@ -599,14 +599,14 @@ fn refresh_allowed(last_check: &AtomicI64, now: i64) -> bool {
         .is_ok()
 }
 
-/// Serialized answers, keyed by the last poll and the configuration file's
-/// mtime. A hit skips loading the configuration and every database query the
-/// payload builder makes.
+/// Serialized answers, keyed by the snapshot revision and the configuration
+/// file's mtime. A hit skips loading the configuration and every database
+/// query the payload builder makes.
 type ResponseCache = Arc<Mutex<Option<(CacheKey, String)>>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CacheKey {
-    last_check_ms: Option<i64>,
+    revision: u64,
     config_mtime: Option<SystemTime>,
     days: u64,
 }
@@ -614,10 +614,7 @@ struct CacheKey {
 fn cached_response(handle: &MonitorHandle, cache: &ResponseCache, days: u64) -> String {
     let snapshot = handle.snapshot();
     let key = CacheKey {
-        last_check_ms: snapshot
-            .last_check
-            .as_ref()
-            .map(|checked| checked.timestamp_millis()),
+        revision: snapshot.revision,
         config_mtime: config_mtime(),
         days,
     };

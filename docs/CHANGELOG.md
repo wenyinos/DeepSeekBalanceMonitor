@@ -2,6 +2,19 @@
 
 All notable changes to DeepSeek Balance Monitor are documented here.
 
+## Rust v2.4.6 (2026-12-22)
+
+### Changed
+
+- **Polling concurrency**: balance and package network requests run in up to four threads and are
+  merged on the polling thread; snapshots carry a `revision`, and the main window rebuilds the tray
+  and runs alerts only when it changes. The poller wakes the interface through a callback.
+- **Modularisation**: `storage`, `widget`, `app` and `notify` are split into responsibility-focused
+  files; `format_busy_hours` moved from `views::status` to `notify::format`, removing the notification
+  layer's reverse dependency on the view layer; demo-table rebuilds run in a transaction.
+- **CI**: restored the strict `clippy -D warnings` gate and fixed all existing warnings; fmt and clippy
+  now pass.
+
 ## Rust v2.4.5 (2026-12-22)
 
 ### Changed

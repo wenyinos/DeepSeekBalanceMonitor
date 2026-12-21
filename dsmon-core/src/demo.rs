@@ -33,9 +33,13 @@ pub fn is_enabled(api_key: &str) -> bool {
 
 /// Rebuilds the demo table, timestamped relative to now.
 pub fn prepare(conn: &Connection) -> Result<(), String> {
-    conn.execute("DROP TABLE IF EXISTS demo_mode_balance", [])
+    // Rebuild atomically: a reader never sees the table dropped or half-filled.
+    let tx = conn
+        .unchecked_transaction()
         .map_err(|error| error.to_string())?;
-    conn.execute(
+    tx.execute("DROP TABLE IF EXISTS demo_mode_balance", [])
+        .map_err(|error| error.to_string())?;
+    tx.execute(
         "CREATE TABLE IF NOT EXISTS demo_mode_balance (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             currency TEXT NOT NULL,
@@ -52,7 +56,7 @@ pub fn prepare(conn: &Connection) -> Result<(), String> {
     .map_err(|error| error.to_string())?;
 
     for (minutes_ago, total, topped, granted, service_status) in SNAPSHOTS {
-        conn.execute(
+        tx.execute(
             "INSERT INTO demo_mode_balance
              (currency, timestamp, total, topped, granted, hourly_rate, busy_hours_left, service_status)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -69,7 +73,7 @@ pub fn prepare(conn: &Connection) -> Result<(), String> {
         )
         .map_err(|error| error.to_string())?;
     }
-    Ok(())
+    tx.commit().map_err(|error| error.to_string())
 }
 
 /// The newest demo reading.

@@ -129,11 +129,15 @@ pub enum Command {
     Stop,
 }
 
+/// A callback the poller calls after publishing a new snapshot.
+pub type Wakeup = std::sync::Arc<dyn Fn() + Send + Sync>;
+
 /// Handle to the polling thread. Dropping it stops the thread.
 pub struct Monitor {
     snapshot: Arc<Mutex<Snapshot>>,
     commands: Sender<Command>,
     thread: Option<JoinHandle<()>>,
+    wakeup: Arc<Mutex<Option<Wakeup>>>,
 }
 
 impl Monitor {
@@ -141,17 +145,28 @@ impl Monitor {
     pub fn start(config: AppConfig) -> Self {
         let snapshot = Arc::new(Mutex::new(Snapshot::default()));
         let (commands, receiver) = mpsc::channel();
+        let wakeup = Arc::new(Mutex::new(None));
 
         let worker_snapshot = Arc::clone(&snapshot);
+        let worker_wakeup = Arc::clone(&wakeup);
         let thread = thread::Builder::new()
             .name("dsmon-poll".to_owned())
-            .spawn(move || run(config, receiver, worker_snapshot))
+            .spawn(move || run(config, receiver, worker_snapshot, worker_wakeup))
             .ok();
 
         Self {
             snapshot,
             commands,
             thread,
+            wakeup,
+        }
+    }
+
+    /// Registers a callback invoked after every published change. The UI uses
+    /// it to request a repaint without a short polling heartbeat.
+    pub fn set_wakeup(&self, callback: Wakeup) {
+        if let Ok(mut slot) = self.wakeup.lock() {
+            *slot = Some(callback);
         }
     }
 
@@ -264,13 +279,19 @@ impl Backoff {
 }
 
 /// The polling loop: one pass at start-up, then a pass per interval or command.
-fn run(config: AppConfig, receiver: Receiver<Command>, snapshot: Arc<Mutex<Snapshot>>) {
+fn run(
+    config: AppConfig,
+    receiver: Receiver<Command>,
+    snapshot: Arc<Mutex<Snapshot>>,
+    wakeup: Arc<Mutex<Option<Wakeup>>>,
+) {
     let mut config = config;
     let mut backoff = Backoff::default();
     let mut update_checked: Option<DateTime<Local>> = None;
 
     poll_once(&config, &snapshot, Scope::Everything, &mut backoff);
     check_for_update(&config, &snapshot, &mut update_checked);
+    wake(&wakeup);
 
     loop {
         let interval = Duration::from_secs(config.interval_minutes.max(1) * 60);
@@ -278,6 +299,7 @@ fn run(config: AppConfig, receiver: Receiver<Command>, snapshot: Arc<Mutex<Snaps
             Ok(Command::Test(id)) => {
                 let config = AppConfig::load();
                 test_account(&config, &id, &snapshot);
+                wake(&wakeup);
                 continue;
             }
             Ok(Command::Refresh) => {
@@ -309,6 +331,16 @@ fn run(config: AppConfig, receiver: Receiver<Command>, snapshot: Arc<Mutex<Snaps
             }
         }
         check_for_update(&config, &snapshot, &mut update_checked);
+        wake(&wakeup);
+    }
+}
+
+/// Wakes the interface after a snapshot change, if one is registered.
+fn wake(wakeup: &Arc<Mutex<Option<Wakeup>>>) {
+    if let Ok(slot) = wakeup.lock() {
+        if let Some(callback) = slot.as_ref() {
+            callback();
+        }
     }
 }
 
@@ -715,7 +747,7 @@ fn gather_balances(
 ) {
     use crate::catalog::{self, Mode};
 
-    let mut balances = std::collections::BTreeMap::new();
+    let mut work: Vec<(String, String, String)> = Vec::new();
     let mut errors = std::collections::BTreeMap::new();
 
     for account in crate::accounts::all(config) {
@@ -730,19 +762,43 @@ fn gather_balances(
             continue;
         }
         match storage::read_secret(&account.id) {
-            Ok(Some(key)) => match fetch_balance(meta.key, &key, proxy) {
-                Ok(found) => {
-                    backoff.record(&account.id, true, config.interval_minutes);
-                    balances.insert(account.id.clone(), found);
-                }
-                Err(error) => {
-                    backoff.record(&account.id, false, config.interval_minutes);
-                    errors.insert(account.id.clone(), error);
-                }
-            },
+            Ok(Some(key)) => work.push((account.id.clone(), meta.key.to_owned(), key)),
             Ok(None) => {}
             Err(error) => {
                 errors.insert(account.id.clone(), error);
+            }
+        }
+    }
+
+    // Network work runs in chunks of at most four scoped threads; the backoff
+    // map is only touched after the chunk has joined.
+    let mut results: Vec<(String, Result<Balances, String>)> = Vec::new();
+    std::thread::scope(|scope| {
+        for chunk in work.chunks(4) {
+            let mut handles = Vec::with_capacity(chunk.len());
+            for (account_id, platform, key) in chunk {
+                handles.push(
+                    scope.spawn(move || (account_id.clone(), fetch_balance(platform, key, proxy))),
+                );
+            }
+            for handle in handles {
+                if let Ok(result) = handle.join() {
+                    results.push(result);
+                }
+            }
+        }
+    });
+
+    let mut balances = std::collections::BTreeMap::new();
+    for (account_id, result) in results {
+        match result {
+            Ok(found) => {
+                backoff.record(&account_id, true, config.interval_minutes);
+                balances.insert(account_id, found);
+            }
+            Err(error) => {
+                backoff.record(&account_id, false, config.interval_minutes);
+                errors.insert(account_id, error);
             }
         }
     }
@@ -921,6 +977,7 @@ fn gather_packages(
     use crate::catalog::{self, Mode};
 
     let mut packages = std::collections::BTreeMap::new();
+    let mut work: Vec<(String, String, String)> = Vec::new();
     for account in crate::accounts::all(config) {
         let Some(meta) = catalog::find(&account.platform) else {
             continue;
@@ -935,25 +992,48 @@ fn gather_packages(
             );
             continue;
         }
-        let subscription = match storage::read_secret(&account.id) {
-            Ok(Some(key)) => match fetch_package(meta.key, &key, proxy) {
-                Ok(quota) => {
-                    backoff.record(&account.id, true, config.interval_minutes);
-                    Subscription::Loaded(quota)
-                }
-                Err(error) => {
-                    backoff.record(&account.id, false, config.interval_minutes);
-                    Subscription::Failed(error)
-                }
-            },
+        match storage::read_secret(&account.id) {
+            Ok(Some(key)) => work.push((account.id.clone(), meta.key.to_owned(), key)),
             Ok(None) => {
                 backoff.record(&account.id, true, config.interval_minutes);
-                Subscription::NotConfigured
+                packages.insert(account.id.clone(), Subscription::NotConfigured);
             }
-            Err(error) => Subscription::Failed(error),
-        };
-        packages.insert(account.id.clone(), subscription);
+            Err(error) => {
+                packages.insert(account.id.clone(), Subscription::Failed(error));
+            }
+        }
     }
+
+    let mut results: Vec<(String, Result<PackageQuota, String>)> = Vec::new();
+    std::thread::scope(|scope| {
+        for chunk in work.chunks(4) {
+            let mut handles = Vec::with_capacity(chunk.len());
+            for (account_id, platform, key) in chunk {
+                handles.push(
+                    scope.spawn(move || (account_id.clone(), fetch_package(platform, key, proxy))),
+                );
+            }
+            for handle in handles {
+                if let Ok(result) = handle.join() {
+                    results.push(result);
+                }
+            }
+        }
+    });
+
+    for (account_id, result) in results {
+        match result {
+            Ok(quota) => {
+                backoff.record(&account_id, true, config.interval_minutes);
+                packages.insert(account_id, Subscription::Loaded(quota));
+            }
+            Err(error) => {
+                backoff.record(&account_id, false, config.interval_minutes);
+                packages.insert(account_id, Subscription::Failed(error));
+            }
+        }
+    }
+
     packages
 }
 

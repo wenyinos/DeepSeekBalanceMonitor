@@ -558,8 +558,6 @@ pub fn status_text(lang: &str, status: &str) -> &'static str {
     )
 }
 
-/// A start with one of the four service states, for the tests.
-
 /// Label for the cleanup button. It names the window it clears, which is the
 /// retention setting the polling loop already prunes at.
 pub fn clear_button(lang: &str, days: u64) -> String {
