@@ -116,21 +116,15 @@ impl Watch {
         if let Some(status) = self.service_status_message(snapshot, config, lang) {
             messages.push(status);
         }
-        if let Some(balance) = self.low_balance_message(snapshot, config, lang) {
-            messages.extend(balance);
-        }
+        messages.extend(self.low_balance_message(snapshot, config, lang));
         if let Some(budget) = self.budget_message(snapshot, config, lang) {
             messages.push(budget);
         }
         if let Some(failure) = self.failure_message(snapshot, config, lang) {
             messages.push(failure);
         }
-        if let Some(package) = self.package_low_message(snapshot, config, lang) {
-            messages.extend(package);
-        }
-        if let Some(brisk) = self.brisk_message(snapshot, config, lang) {
-            messages.extend(brisk);
-        }
+        messages.extend(self.package_low_message(snapshot, config, lang));
+        messages.extend(self.brisk_message(snapshot, config, lang));
         if let Some(peak) = self.peak_message(config, lang) {
             messages.push(peak);
         }

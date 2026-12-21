@@ -212,11 +212,11 @@ pub fn payload(snapshot: &crate::monitor::Snapshot, config: &AppConfig, days: u6
     } else {
         DEFAULT_DAYS
     };
-    let configured = storage::read_all_secrets().unwrap_or_default();
+    let configured = storage::configured_secret_keys().unwrap_or_default();
     let platforms: Vec<Platform> = crate::accounts::all(config)
         .filter(|account| account.show_in_widget)
         .filter(|account| catalog::find(&account.platform).is_some_and(|meta| meta.implemented))
-        .filter(|account| configured.contains_key(&account.id))
+        .filter(|account| configured.contains(&account.id))
         .map(|account| platform(snapshot, account, days))
         .collect();
 
@@ -473,7 +473,7 @@ fn start_on(handle: MonitorHandle, port: u16) -> Result<Server, String> {
                 // busy or stalled client is turned away instead of growing a
                 // thread per connection.
                 if active
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                         (count < MAX_CONCURRENT_CONNECTIONS).then_some(count + 1)
                     })
                     .is_err()
@@ -879,8 +879,7 @@ pub fn get(port: u16, path: &str) -> Result<String, String> {
     // Read at most one byte past the limit so an oversized reply is noticed
     // instead of being loaded into memory in full.
     let mut bytes = Vec::new();
-    stream
-        .by_ref()
+    std::io::Read::by_ref(&mut stream)
         .take(MAX_RESPONSE_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| error.to_string())?;

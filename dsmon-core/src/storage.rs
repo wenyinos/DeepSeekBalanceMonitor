@@ -316,7 +316,10 @@ fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool, S
 fn backup_before_accounts(conn: &Connection) {
     let path = paths::state_dir().join("dsmon.db.before-accounts");
     let _ = std::fs::remove_file(&path);
-    if let Err(error) = conn.execute("VACUUM INTO ?1", params![path.to_string_lossy()]) {
+    if let Err(error) = conn.execute(
+        "VACUUM INTO ?1",
+        params![path.to_string_lossy().to_string()],
+    ) {
         let _ = log_line(&format!(
             "The pre-account backup could not be written: {error}"
         ));
@@ -1044,9 +1047,12 @@ pub fn read_all_secrets() -> Result<std::collections::BTreeMap<String, String>, 
     let mut secrets = std::collections::BTreeMap::new();
     for row in rows {
         let (key, encrypted) = row.map_err(|error| error.to_string())?;
-        let value = crypto::decrypt(&encrypted)?;
-        if !value.trim().is_empty() {
-            secrets.insert(key, value);
+        // One unreadable key must not hide every readable one from the
+        // settings page; it is counted as missing instead.
+        if let Ok(value) = crypto::decrypt(&encrypted) {
+            if !value.trim().is_empty() {
+                secrets.insert(key, value);
+            }
         }
     }
     Ok(secrets)
@@ -1183,8 +1189,11 @@ pub fn backup_now(parent: &std::path::Path) -> Result<std::path::PathBuf, String
     let result = (|| -> Result<(), String> {
         let database = temporary.join("dsmon.db");
         let conn = open_db()?;
-        conn.execute("VACUUM INTO ?1", params![database.to_string_lossy()])
-            .map_err(|error| error.to_string())?;
+        conn.execute(
+            "VACUUM INTO ?1",
+            params![database.to_string_lossy().to_string()],
+        )
+        .map_err(|error| error.to_string())?;
         drop(conn);
 
         let key = paths::secret_key_file();
@@ -1308,7 +1317,7 @@ pub fn apply_pending_restore() -> Result<Option<std::path::PathBuf>, String> {
     paths::ensure_dir(&paths::config_dir()).map_err(|error| error.to_string())?;
 
     let mut moved: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
-    let mut rollback = |moved: &[(std::path::PathBuf, std::path::PathBuf)]| {
+    let rollback = |moved: &[(std::path::PathBuf, std::path::PathBuf)]| {
         for (from, to) in moved.iter().rev() {
             let _ = std::fs::rename(to, from);
         }
