@@ -282,11 +282,11 @@ impl App {
         app.announce_start_up();
         app
     }
+}
 
-    /// Reloads the records for the current filters and the balance page on
-    /// screen, since each provider keeps its own history.
-    include!("actions.rs");
+include!("actions.rs");
 
+impl App {
     /// Closing the window puts it out of the way and leaves the application
     /// running; only the tray's quit entry ends it.
     fn hide_on_close(&self, ctx: &egui::Context) {
