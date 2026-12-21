@@ -880,13 +880,13 @@ pub fn get(port: u16, path: &str) -> Result<String, String> {
     // Read at most one byte past the limit so an oversized reply is noticed
     // instead of being loaded into memory in full.
     let mut bytes = Vec::new();
-    std::io::Read::by_ref(&mut stream)
+    let read = std::io::Read::by_ref(&mut stream)
         .take(MAX_RESPONSE_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| error.to_string())?;
+        .read_to_end(&mut bytes);
     if bytes.len() > MAX_RESPONSE_BYTES {
         return Err("the reply was too large".to_owned());
     }
+    read.map_err(|error| error.to_string())?;
     let response = String::from_utf8(bytes).map_err(|error| error.to_string())?;
 
     let (head, body) = response
