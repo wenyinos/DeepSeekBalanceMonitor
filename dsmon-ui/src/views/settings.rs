@@ -395,9 +395,9 @@ fn account_row(
         } else {
             (view.text("key_status_missing"), palette.warning)
         };
-        let mut response = ui.label(RichText::new(status).size(10.0).color(color));
+        let response = ui.label(RichText::new(status).size(10.0).color(color));
         if let Some(result) = result {
-            response = response.on_hover_text(&result.message);
+            response.on_hover_text(&result.message);
         }
         if ui.small_button(view.text("test_key")).clicked() {
             *test = Some(account.id.clone());

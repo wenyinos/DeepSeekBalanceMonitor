@@ -1054,7 +1054,7 @@ impl Widget {
                                     {
                                         let mut totals: std::collections::BTreeMap<String, f64> =
                                             std::collections::BTreeMap::new();
-                                        for platform in group {
+                                        for platform in group.iter() {
                                             if let Some(balance) = platform.balances.first() {
                                                 *totals
                                                     .entry(balance.currency.clone())

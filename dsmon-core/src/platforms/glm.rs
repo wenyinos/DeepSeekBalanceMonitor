@@ -93,7 +93,7 @@ fn read_quota(body: &serde_json::Value, now: i64) -> Result<PackageQuota, String
         .get("success")
         .and_then(|success| success.as_bool())
         .unwrap_or(false);
-    if !matches!(code, 0 | 200) && !success {
+    if !matches!(code, 0 | 200) || !success {
         let message = body
             .get("msg")
             .or_else(|| body.get("message"))
@@ -190,10 +190,35 @@ mod tests {
         let error = read_quota(&refused, 0).expect_err("a failure is an error");
         assert!(error.contains("invalid api key"), "{error}");
 
-        // A code of 0 counts even when the flag is missing.
-        let ok = serde_json::json!({ "code": 200, "data": { "limits": [
+        let ok = serde_json::json!({ "code": 200, "success": true, "data": { "limits": [
             { "type": "TOKENS_LIMIT", "percentage": 3.0 }] } });
         assert!(read_quota(&ok, 0).is_ok());
+    }
+
+    #[test]
+    fn a_server_code_or_false_success_is_an_error() {
+        let limits = serde_json::json!([
+            { "type": "TOKENS_LIMIT", "percentage": 3.0 }
+        ]);
+
+        let server_error = serde_json::json!({
+            "code": 500,
+            "success": true,
+            "msg": "upstream failure",
+            "data": { "limits": limits }
+        });
+        let error = read_quota(&server_error, 0).expect_err("code must be 0 or 200");
+        assert!(error.contains("500"), "{error}");
+        assert!(error.contains("upstream failure"), "{error}");
+
+        let unsuccessful = serde_json::json!({
+            "code": 0,
+            "success": false,
+            "msg": "quota unavailable",
+            "data": { "limits": limits }
+        });
+        let error = read_quota(&unsuccessful, 0).expect_err("success must be true");
+        assert!(error.contains("quota unavailable"), "{error}");
     }
 
     #[test]

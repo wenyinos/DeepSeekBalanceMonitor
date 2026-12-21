@@ -651,6 +651,7 @@ struct RequestHead {
     host: String,
 }
 
+#[derive(Debug)]
 enum HeadError {
     Io(io::Error),
     TooLarge,

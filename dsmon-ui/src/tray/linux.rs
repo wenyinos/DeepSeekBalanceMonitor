@@ -149,7 +149,7 @@ impl TrayHandle {
     /// a failed one means the icon can no longer be trusted as present, which
     /// is the answer the window-hiding logic needs.
     pub fn is_registered(&self) -> bool {
-        self.handle.update(|_| {}).is_ok()
+        self.handle.update(|_| {}).is_some()
     }
 }
 

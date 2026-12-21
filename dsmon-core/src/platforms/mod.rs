@@ -11,27 +11,83 @@ pub mod openrouter;
 pub mod status;
 pub mod stepfun;
 
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use reqwest::Proxy;
 
 use crate::config::AppConfig;
 
-/// Builds a blocking HTTP client with the given timeout and optional proxy.
+/// The largest JSON response body this crate reads (1 MiB).
+pub const JSON_BODY_LIMIT: usize = 1024 * 1024;
+
+/// The largest HTML status page body this crate reads (4 MiB).
+pub const HTML_BODY_LIMIT: usize = 4 * 1024 * 1024;
+
+/// How long establishing a connection may take.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+type ClientCache = Mutex<BTreeMap<(String, u64), reqwest::blocking::Client>>;
+
+fn client_cache() -> &'static ClientCache {
+    static CACHE: OnceLock<ClientCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// Builds or reuses a blocking HTTP client with the given timeout and optional
+/// proxy.
+///
+/// A client owns a TLS session store and a connection pool, so one is kept per
+/// `(proxy, timeout)` instead of being rebuilt for every account and poll.
 pub fn http_client(
     timeout: Duration,
     http_proxy: &str,
 ) -> Result<reqwest::blocking::Client, String> {
     install_tls_provider();
-    let mut builder = reqwest::blocking::Client::builder().timeout(timeout);
     let proxy = http_proxy.trim();
+    let key = (proxy.to_owned(), timeout.as_secs());
+    {
+        let cache = client_cache()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(client) = cache.get(&key) {
+            return Ok(client.clone());
+        }
+    }
+
+    let mut builder = reqwest::blocking::Client::builder()
+        .timeout(timeout)
+        .connect_timeout(CONNECT_TIMEOUT);
     if !proxy.is_empty() {
         builder =
             builder.proxy(Proxy::all(proxy).map_err(|error| sanitize_message(&error.to_string()))?);
     }
-    builder
+    let client = builder
         .build()
-        .map_err(|error| sanitize_message(&error.to_string()))
+        .map_err(|error| sanitize_message(&error.to_string()))?;
+
+    let mut cache = client_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    Ok(cache.entry(key).or_insert(client).clone())
+}
+
+/// Reads a response body as UTF-8, refusing one longer than `limit` bytes.
+pub fn read_limited_text(
+    response: reqwest::blocking::Response,
+    limit: usize,
+) -> Result<String, String> {
+    let mut body = Vec::new();
+    let mut limited = response.take(limit.saturating_add(1) as u64);
+    limited
+        .read_to_end(&mut body)
+        .map_err(|error| sanitize_message(&error.to_string()))?;
+    if body.len() > limit {
+        return Err(format!("response body exceeded the {limit}-byte limit"));
+    }
+    String::from_utf8(body).map_err(|_| "response body is not valid UTF-8".to_owned())
 }
 
 /// Installs the TLS provider every client in this crate is built with.
