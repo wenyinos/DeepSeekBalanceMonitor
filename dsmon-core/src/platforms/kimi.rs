@@ -57,12 +57,19 @@ pub fn fetch_balance(platform: &str, api_key: &str, proxy: &str) -> Result<Balan
         .ok_or_else(|| "Kimi returned no balance data".to_owned())?;
 
     let mut balances = Balances::new();
+    let clamp = |value: f64| {
+        if value.is_finite() {
+            value.max(0.0)
+        } else {
+            0.0
+        }
+    };
     balances.insert(
         catalog::default_currency(platform).to_owned(),
         Balance {
-            total_balance: data.available_balance,
-            granted_balance: data.voucher_balance,
-            topped_up_balance: data.cash_balance,
+            total_balance: clamp(data.available_balance),
+            granted_balance: clamp(data.voucher_balance),
+            topped_up_balance: clamp(data.cash_balance),
         },
     );
     Ok(balances)

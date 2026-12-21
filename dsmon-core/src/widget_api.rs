@@ -892,6 +892,16 @@ pub fn get(port: u16, path: &str) -> Result<String, String> {
     let (head, body) = response
         .split_once("\r\n\r\n")
         .ok_or_else(|| "the reply had no body".to_owned())?;
+    if let Some(length) = head.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("content-length")
+            .then(|| value.trim().parse::<usize>().ok())
+            .flatten()
+    }) {
+        if length > MAX_RESPONSE_BYTES {
+            return Err("the reply was too large".to_owned());
+        }
+    }
     let status = head.lines().next().unwrap_or_default();
     if !status.contains(" 200 ") {
         return Err(format!("the application answered {status}"));
@@ -1078,8 +1088,13 @@ mod tests {
                 let mut request = [0u8; 128];
                 let _ = stream.read(&mut request);
                 let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
-                let _ = stream.write_all(&vec![b'a'; MAX_RESPONSE_BYTES + 1]);
+                // The header alone announces the oversized body; a client that
+                // trusts it need not read (and cannot be reset by) the body.
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                    MAX_RESPONSE_BYTES + 1
+                );
+                let _ = stream.write_all(header.as_bytes());
             }
         });
 

@@ -42,12 +42,19 @@ pub fn fetch_balance(platform: &str, api_key: &str, proxy: &str) -> Result<Balan
         .map_err(|error| format!("StepFun JSON parse failed: {error}"))?;
 
     let mut balances = Balances::new();
+    let clamp = |value: f64| {
+        if value.is_finite() {
+            value.max(0.0)
+        } else {
+            0.0
+        }
+    };
     balances.insert(
         catalog::default_currency(platform).to_owned(),
         Balance {
-            total_balance: account.balance,
-            granted_balance: account.total_voucher_balance,
-            topped_up_balance: account.total_cash_balance,
+            total_balance: clamp(account.balance),
+            granted_balance: clamp(account.total_voucher_balance),
+            topped_up_balance: clamp(account.total_cash_balance),
         },
     );
     Ok(balances)
