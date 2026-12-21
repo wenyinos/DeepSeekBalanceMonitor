@@ -1212,11 +1212,11 @@ mod tests {
 
         let mut watch = Watch::default();
         assert!(
-            watch.brisk_message(&snapshot, &config, "en").is_some(),
+            !watch.brisk_message(&snapshot, &config, "en").is_empty(),
             "the first judgement of the day speaks"
         );
         assert!(
-            watch.brisk_message(&snapshot, &config, "en").is_none(),
+            watch.brisk_message(&snapshot, &config, "en").is_empty(),
             "and the same day does not speak twice"
         );
 
@@ -1226,9 +1226,9 @@ mod tests {
         quiet
             .today_spend
             .insert("deepseek".to_owned(), ("CNY".to_owned(), 1.0));
-        assert!(watch.brisk_message(&quiet, &config, "en").is_none());
+        assert!(watch.brisk_message(&quiet, &config, "en").is_empty());
         assert!(
-            watch.brisk_message(&snapshot, &config, "en").is_some(),
+            !watch.brisk_message(&snapshot, &config, "en").is_empty(),
             "and then it can speak again"
         );
     }
