@@ -116,6 +116,9 @@ struct App {
     /// When the stored widget setting was last read back, so the tray entry
     /// follows a change the widget made to it.
     widget_checked: std::time::Instant,
+    /// Snapshot revision the tray and alert pass last ran for. A forced change
+    /// (settings saved) sets this to `u64::MAX` so the next frame republishes.
+    last_snapshot_revision: u64,
 }
 
 impl App {
@@ -179,6 +182,8 @@ impl App {
         }
 
         let monitor = Monitor::start(config.clone());
+        let repaint_ctx = cc.egui_ctx.clone();
+        monitor.set_wakeup(std::sync::Arc::new(move || repaint_ctx.request_repaint()));
 
         // The desktop widget reads everything it draws from here. A port that
         // cannot be taken is written to the log and the application carries on
@@ -267,6 +272,7 @@ impl App {
             _instance: instance,
             alerts: crate::notify::Watch::default(),
             widget_checked: std::time::Instant::now(),
+            last_snapshot_revision: u64::MAX,
             hide_at_start: starts_minimized()
                 .then(|| std::time::Instant::now() + std::time::Duration::from_secs(15)),
             quitting: false,
@@ -387,6 +393,7 @@ impl App {
         self.forget_removed_accounts(&previous);
 
         self.config.accounts = self.settings.draft.accounts.clone();
+        self.last_snapshot_revision = u64::MAX;
         if let Err(error) = self.config.save() {
             self.settings.notice = Some(error);
             return;
@@ -454,6 +461,7 @@ impl App {
         let language_changed = self.config.ui_language != draft.ui_language;
         let auto_start_changed = self.config.auto_start != draft.auto_start;
         self.config = draft;
+        self.last_snapshot_revision = u64::MAX;
         self.configured = configured_platforms(&self.config);
         self.settings.configured = self.configured.clone();
         self.stored_accounts = stored_accounts(&self.config);
@@ -740,13 +748,15 @@ impl eframe::App for App {
         self.drain_tray_commands(ctx);
         self.drain_instance_requests(ctx);
         self.follow_widget_setting();
-        self.tray.publish(
-            &crate::tray::status(&snapshot, &self.config, &lang),
-            &icon_theme(&self.config),
-        );
-
-        for message in self.alerts.judge(&snapshot, &self.config, &lang) {
-            crate::notify::send(message);
+        if snapshot.revision != self.last_snapshot_revision {
+            self.last_snapshot_revision = snapshot.revision;
+            self.tray.publish(
+                &crate::tray::status(&snapshot, &self.config, &lang),
+                &icon_theme(&self.config),
+            );
+            for message in self.alerts.judge(&snapshot, &self.config, &lang) {
+                crate::notify::send(message);
+            }
         }
 
         // A start asked for by the session stays out of the way — but only once
