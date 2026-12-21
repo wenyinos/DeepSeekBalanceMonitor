@@ -896,10 +896,4 @@ fn show_window(ctx: &egui::Context) {
     }
 }
 
-/// Whether this platform lets a window disappear and be brought back.
-///
-/// Wayland leaves that to the compositor: winit's backend ignores a request to
-/// hide a surface, refuses to unminimize one, and its focus request does
-/// nothing, so a close there has to minimize instead and the window comes back
-/// from the task bar.
 include!("platform.rs");

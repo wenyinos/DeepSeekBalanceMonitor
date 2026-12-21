@@ -1,3 +1,4 @@
+/// The wash a hovered title-bar button sits on.
 fn wash(palette: &Palette) -> Color32 {
     if palette.dark {
         Color32::from_rgba_unmultiplied(0xff, 0xff, 0xff, 22)

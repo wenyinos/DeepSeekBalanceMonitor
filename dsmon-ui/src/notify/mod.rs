@@ -7,8 +7,8 @@
 //! What is said and when is decided here, in a form that can be tested; how it
 //! is delivered belongs to the platform modules.
 
+pub(crate) mod format;
 #[cfg(target_os = "linux")]
-mod format;
 mod linux;
 #[cfg(target_os = "windows")]
 pub(crate) mod windows;

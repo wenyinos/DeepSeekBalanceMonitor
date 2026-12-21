@@ -11,6 +11,7 @@ use egui::{FontId, RichText};
 
 use super::{card, history, status_color, status_dot, View};
 use crate::fonts::DIGITS_FAMILY;
+use crate::notify::format::format_busy_hours;
 
 /// What the page asks the application to do.
 #[derive(Debug, Clone, PartialEq, Eq)]

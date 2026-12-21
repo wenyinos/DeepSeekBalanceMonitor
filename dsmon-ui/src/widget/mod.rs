@@ -756,5 +756,4 @@ impl Widget {
     }
 }
 
-/// The wash a hovered title-bar button sits on.
 include!("chrome.rs");
