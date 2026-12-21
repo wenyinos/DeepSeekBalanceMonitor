@@ -19,15 +19,34 @@ on:
       - "packaging/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "rust-toolchain.toml"
       - ".github/workflows/windows.yml"
   workflow_dispatch:
 
 jobs:
+  check:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Check formatting
+        run: cargo fmt --all --check
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
   build:
+    needs: check
     runs-on: windows-latest
     permissions:
       actions: read
-      contents: write
+      contents: read
       id-token: write
     env:
       SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
@@ -45,15 +64,15 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust
         run: |
-          rustup toolchain install stable --profile minimal --component rustfmt
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
           rustup target add ${{ matrix.target }}
 
-      - name: Check formatting
-        run: cargo fmt --all --check
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       # The same code on either architecture: running the suite twice would
       # only take twice as long.
@@ -69,11 +88,16 @@ jobs:
         id: version
         shell: pwsh
         run: |
+          $manifestVersion = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' |
+            Select-Object -First 1).Matches.Groups[1].Value
+          if (-not $manifestVersion) { throw "the version could not be read from Cargo.toml" }
           if ("${env:GITHUB_REF_NAME}" -like "v*") {
             $version = "${env:GITHUB_REF_NAME}".Substring(1)
+            if ($version -ne $manifestVersion) {
+              throw "tag version $version does not match Cargo.toml version $manifestVersion"
+            }
           } else {
-            $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' |
-              Select-Object -First 1).Matches.Groups[1].Value
+            $version = $manifestVersion
           }
           if (-not $version) { throw "the version could not be read" }
           # Both the version and the file names are used downstream: the WiX
@@ -101,7 +125,7 @@ jobs:
       - name: Upload the executable for signing
         id: upload-exe
         if: env.SIGNING_CONFIGURED == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: unsigned-exe-${{ matrix.arch }}
           path: build/${{ steps.version.outputs.asset }}.exe
@@ -109,7 +133,7 @@ jobs:
       - name: Sign the executable
         id: sign-exe
         if: env.SIGNING_CONFIGURED == 'true'
-        uses: signpath/github-action-submit-signing-request@v2
+        uses: signpath/github-action-submit-signing-request@c92b958760219087e01f8d67a1669ed57afe2627 # v2
         with:
           api-token: ${{ env.SIGNPATH_API_TOKEN }}
           organization-id: ${{ env.SIGNPATH_ORG_ID }}
@@ -125,7 +149,7 @@ jobs:
       - name: Upload the widget for signing
         id: upload-widget
         if: env.SIGNING_CONFIGURED == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: unsigned-widget-${{ matrix.arch }}
           path: build/${{ steps.version.outputs.widget }}.exe
@@ -133,7 +157,7 @@ jobs:
       - name: Sign the widget
         id: sign-widget
         if: env.SIGNING_CONFIGURED == 'true'
-        uses: signpath/github-action-submit-signing-request@v2
+        uses: signpath/github-action-submit-signing-request@c92b958760219087e01f8d67a1669ed57afe2627 # v2
         with:
           api-token: ${{ env.SIGNPATH_API_TOKEN }}
           organization-id: ${{ env.SIGNPATH_ORG_ID }}
@@ -183,7 +207,7 @@ jobs:
       - name: Upload the installer for signing
         id: upload-msi
         if: env.SIGNING_CONFIGURED == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: unsigned-msi-${{ matrix.arch }}
           path: build/${{ steps.version.outputs.asset }}.msi
@@ -191,7 +215,7 @@ jobs:
       - name: Sign the installer
         id: sign-msi
         if: env.SIGNING_CONFIGURED == 'true'
-        uses: signpath/github-action-submit-signing-request@v2
+        uses: signpath/github-action-submit-signing-request@c92b958760219087e01f8d67a1669ed57afe2627 # v2
         with:
           api-token: ${{ env.SIGNPATH_API_TOKEN }}
           organization-id: ${{ env.SIGNPATH_ORG_ID }}
@@ -259,7 +283,7 @@ jobs:
       - name: Upload the widget installer for signing
         id: upload-widget-msi
         if: env.SIGNING_CONFIGURED == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: unsigned-widget-msi-${{ matrix.arch }}
           path: build/${{ steps.version.outputs.widget }}.msi
@@ -267,7 +291,7 @@ jobs:
       - name: Sign the widget installer
         id: sign-widget-msi
         if: env.SIGNING_CONFIGURED == 'true'
-        uses: signpath/github-action-submit-signing-request@v2
+        uses: signpath/github-action-submit-signing-request@c92b958760219087e01f8d67a1669ed57afe2627 # v2
         with:
           api-token: ${{ env.SIGNPATH_API_TOKEN }}
           organization-id: ${{ env.SIGNPATH_ORG_ID }}
@@ -313,7 +337,7 @@ jobs:
       # Two installers, one per program; the bare executables are only ever
       # wrapped.
       - name: Upload the installers
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: deepseek-balance-monitor-windows-${{ matrix.arch }}
           path: |
@@ -334,11 +358,8 @@ jobs:
       cancel-in-progress: false
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
       - name: Collect the installers
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: deepseek-balance-monitor-windows-*
           merge-multiple: true
@@ -352,7 +373,7 @@ jobs:
       # would replace whatever is there with GitHub's own list, and which of the
       # two workflows finishes last is not something either of them decides.
       - name: Publish release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: |
             packages/*.msi
