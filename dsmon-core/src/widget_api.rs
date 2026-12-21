@@ -878,7 +878,10 @@ pub fn get(port: u16, path: &str) -> Result<String, String> {
         .map_err(|error| error.to_string())?;
 
     // Read at most one byte past the limit so an oversized reply is noticed
-    // instead of being loaded into memory in full.
+    // instead of being loaded into memory in full. A connection reset can
+    // arrive before the last read; the bytes already received still carry the
+    // response head, so the declared length is checked before the IO error is
+    // reported.
     let mut bytes = Vec::new();
     let read = std::io::Read::by_ref(&mut stream)
         .take(MAX_RESPONSE_BYTES as u64 + 1)
@@ -886,27 +889,38 @@ pub fn get(port: u16, path: &str) -> Result<String, String> {
     if bytes.len() > MAX_RESPONSE_BYTES {
         return Err("the reply was too large".to_owned());
     }
+    let partial = String::from_utf8_lossy(&bytes);
+    if let Some((head, _)) = partial.split_once("\r\n\r\n") {
+        if declared_length(head).is_some_and(|length| length > MAX_RESPONSE_BYTES) {
+            return Err("the reply was too large".to_owned());
+        }
+    }
     read.map_err(|error| error.to_string())?;
     let response = String::from_utf8(bytes).map_err(|error| error.to_string())?;
 
     let (head, body) = response
         .split_once("\r\n\r\n")
         .ok_or_else(|| "the reply had no body".to_owned())?;
-    if let Some(length) = head.lines().find_map(|line| {
-        let (name, value) = line.split_once(':')?;
-        name.eq_ignore_ascii_case("content-length")
-            .then(|| value.trim().parse::<usize>().ok())
-            .flatten()
-    }) {
-        if length > MAX_RESPONSE_BYTES {
-            return Err("the reply was too large".to_owned());
-        }
+    if declared_length(head).is_some_and(|length| length > MAX_RESPONSE_BYTES) {
+        return Err("the reply was too large".to_owned());
     }
     let status = head.lines().next().unwrap_or_default();
     if !status.contains(" 200 ") {
         return Err(format!("the application answered {status}"));
     }
     Ok(body.to_owned())
+}
+
+/// The `Content-Length` a response head declares, when it can be read.
+fn declared_length(head: &str) -> Option<usize> {
+    head.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        if name.eq_ignore_ascii_case("content-length") {
+            value.trim().parse::<usize>().ok()
+        } else {
+            None
+        }
+    })
 }
 
 /// Fetches a path and parses the payload, which is what a client wants.
