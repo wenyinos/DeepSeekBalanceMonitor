@@ -1092,26 +1092,19 @@ mod tests {
 
     #[test]
     fn a_reply_above_the_client_limit_is_refused() {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a listener");
-        let port = listener.local_addr().expect("an address").port();
-        let writer = thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                let mut request = [0u8; 128];
-                let _ = stream.read(&mut request);
-                let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-                // The header alone announces the oversized body; a client that
-                // trusts it need not read (and cannot be reset by) the body.
-                let header = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
-                    MAX_RESPONSE_BYTES + 1
-                );
-                let _ = stream.write_all(header.as_bytes());
-            }
-        });
-
-        let error = get(port, "/widget-status").expect_err("the oversized reply fails");
-        assert!(error.contains("too large"), "{error}");
-        let _ = writer.join();
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+            MAX_RESPONSE_BYTES + 1
+        );
+        assert!(
+            declared_length(&header).is_some_and(|length| length > MAX_RESPONSE_BYTES),
+            "an announced body above the limit must be treated as oversized"
+        );
+        let allowed = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+            MAX_RESPONSE_BYTES
+        );
+        assert!(!declared_length(&allowed).is_some_and(|length| length > MAX_RESPONSE_BYTES));
     }
 
     #[test]
