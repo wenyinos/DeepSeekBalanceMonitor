@@ -909,7 +909,7 @@ checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
 
 [[package]]
 name = "dsmon-core"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "ab_glyph",
  "aws-lc-rs",
@@ -925,7 +925,7 @@ dependencies = [
 
 [[package]]
 name = "dsmon-ui"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "chrono",
  "dsmon-core",

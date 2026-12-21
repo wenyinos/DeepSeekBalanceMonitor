@@ -1,7 +1,7 @@
 # Contributing
 
 > 本文档保留 v2.0.2 的 Python-Windows 运行时架构记录，供贡献者了解历史基线；当前 `rust-2.x`
-> 分支为 Rust 2.4.5，实现以 `docs/` 与源码为准，OpenCode Go 精确额度见 §2.2。
+> 分支为 Rust 2.4.6，实现以 `docs/` 与源码为准，OpenCode Go 精确额度见 §2.2。
 > 权威细节（配置/密钥存储/多平台矩阵/忙时算法）见 `docs/`（索引 `docs/README.md`）；agent 高信号事实见 `AGENTS.md`。
 > 同一功能存在 Python 与 Rust 双实现，修改 API 客户端 / 忙时速率算法 / 告警逻辑时必须同步检查两端。
 
