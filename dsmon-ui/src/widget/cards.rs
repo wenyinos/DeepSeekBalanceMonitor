@@ -697,7 +697,7 @@ fn format_amount(value: f64) -> String {
 
 /// "12d 3h", the way the status page writes the estimate.
 fn format_busy_hours(hours: f64) -> String {
-    crate::views::status::format_busy_hours(hours)
+    crate::notify::format::format_busy_hours(hours)
 }
 
 /// The platform's own status page, as one line: a dot in the health colour and

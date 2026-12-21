@@ -428,16 +428,3 @@ fn health_card(ui: &mut egui::Ui, view: &View<'_>, snapshot: &Snapshot) {
         });
     });
 }
-
-pub(crate) fn format_busy_hours(hours: f64) -> String {
-    if !hours.is_finite() || hours <= 0.0 {
-        return "--".to_owned();
-    }
-    let days = (hours / 24.0).floor();
-    let remainder = (hours % 24.0).floor();
-    if days > 0.0 {
-        format!("{days:.0}d {remainder:.0}h")
-    } else {
-        format!("{remainder:.0}h")
-    }
-}

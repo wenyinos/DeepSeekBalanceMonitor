@@ -22,6 +22,9 @@ const NONCE_LEN: usize = 12;
 const KEY_LEN: usize = 32;
 const TAG_LEN: usize = 16;
 
+/// One key file's state and the key read from it.
+type KeyCache = std::sync::Mutex<Option<(PathBuf, SystemTime, u64, [u8; KEY_LEN])>>;
+
 /// Encrypts `plaintext`, returning `PREFIX || nonce || ciphertext || tag`.
 pub fn encrypt(plaintext: &str) -> Result<Vec<u8>, String> {
     encrypt_with(&load_or_create_key()?, plaintext)
@@ -104,8 +107,7 @@ pub fn decrypt_with_key_file(blob: &[u8], path: &Path) -> Result<String, String>
 /// process, and read through a helper that waits out a write in progress.
 fn load_or_create_key() -> Result<[u8; KEY_LEN], String> {
     static KEY_FILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    static KEY_CACHE: std::sync::Mutex<Option<(PathBuf, SystemTime, u64, [u8; KEY_LEN])>> =
-        std::sync::Mutex::new(None);
+    static KEY_CACHE: KeyCache = std::sync::Mutex::new(None);
     let _guard = KEY_FILE.lock().unwrap_or_else(|error| error.into_inner());
 
     let path = paths::secret_key_file();
@@ -173,11 +175,7 @@ fn load_or_create_key() -> Result<[u8; KEY_LEN], String> {
 
 /// Remembers the key together with the file state it was read from. A key
 /// file that is replaced or rewritten is noticed by its mtime and length.
-fn cache_key(
-    cache: &std::sync::Mutex<Option<(PathBuf, SystemTime, u64, [u8; KEY_LEN])>>,
-    path: &Path,
-    key: &[u8; KEY_LEN],
-) {
+fn cache_key(cache: &KeyCache, path: &Path, key: &[u8; KEY_LEN]) {
     let Ok(metadata) = std::fs::metadata(path) else {
         return;
     };
