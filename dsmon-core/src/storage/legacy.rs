@@ -1,5 +1,4 @@
 /// Secret names used by the earlier builds, mapped to the platform they belong to.
-
 const LEGACY_SECRET_NAMES: [(&str, &str); 3] = [
     ("api_key", KEY_DEEPSEEK),
     ("opencode_go_api_key", KEY_OPENCODE_GO),

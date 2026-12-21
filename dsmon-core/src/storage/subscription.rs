@@ -1,5 +1,4 @@
 /// Appends a monthly-allowance reading taken now.
-
 pub fn save_subscription_usage(
     account_id: &str,
     provider: &str,

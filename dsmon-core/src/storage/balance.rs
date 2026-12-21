@@ -1,5 +1,4 @@
 /// Appends the current balances, skipping readings identical to a recent one.
-
 pub fn save_balance_history(
     account_id: &str,
     platform: &str,

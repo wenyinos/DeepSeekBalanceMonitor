@@ -1,5 +1,4 @@
 /// Reads and decrypts a stored secret. Empty values read as absent.
-
 pub fn read_secret(key: &str) -> Result<Option<String>, String> {
     let conn = open_db()?;
     let encrypted = match conn.query_row(

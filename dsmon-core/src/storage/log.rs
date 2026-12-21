@@ -4,7 +4,6 @@
 /// `app.log.1`, which keeps one previous generation around. A message is
 /// written on one line: newlines are flattened so a multi-line platform error
 /// cannot forge log entries.
-
 pub fn log_line(message: &str) -> std::io::Result<()> {
     use std::io::Write;
     paths::ensure_dir(&paths::state_dir())?;

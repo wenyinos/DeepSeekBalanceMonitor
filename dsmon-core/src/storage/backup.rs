@@ -1,5 +1,4 @@
 /// The marker a settings-page restore leaves for the next start.
-
 const RESTORE_MARKER: &str = ".restore-pending";
 
 /// Copies the live database, the key file and the configuration into a new
