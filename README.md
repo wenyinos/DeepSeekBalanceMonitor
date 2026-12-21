@@ -1,4 +1,4 @@
-# DeepSeek Balance Monitor 2.4.3
+# DeepSeek Balance Monitor 2.4.5
 
 A desktop application for Windows and Linux that keeps an eye on your DeepSeek account — and on
 the other providers it knows — from the system tray. One Rust application, one user interface,
@@ -20,6 +20,11 @@ is involved. The desktop widget reads the same payload, so the same buckets appe
 `usedMicroCents` / `limitMicroCents` values, so the five-hour, weekly and monthly percentages keep
 their decimal part. If that internal endpoint is unavailable the public usage endpoint is used
 as-is — its integer percentages, with no local estimation. The old refinement model is gone.
+
+**2.4.5** is a full reliability and density pass: account-correct consumption history, atomic
+configuration writes, safer backup/restore, a reusable HTTP client with bounded responses, a
+five-week activity heat map, a compact one-line-per-window widget layout, and expanded CI gates.
+The desktop widget and the main window share the same payload and wording throughout.
 
 ![Overview and desktop widget](assets/preview_overview.png)
 
@@ -93,7 +98,8 @@ each release's notes carry a download table split by platform and architecture, 
 file name, plus `checksums-*.txt` in the same release for verifying the SHA256.
 
 The application and the **desktop widget** are packaged apart: install the application alone, or
-both, and upgrade the two separately. XWayland and Vulkan are required; a Simplified Chinese font
+both, and upgrade the two separately. XWayland, OpenGL and EGL are required; Vulkan is only needed
+for the opt-in wgpu renderer, and a Simplified Chinese font
 is recommended, so a normal install pulls it in while the English interface works without one.
 
 ## First run
@@ -141,7 +147,7 @@ Toolchain: stable. The Linux packages are built in a Debian 12 container so the 
 glibc 2.36 floor:
 
 ```bash
-packaging/build-packages.sh 2.4.3 arm64 target/release/dsmon2 dist
+packaging/build-packages.sh 2.4.5 arm64 target/release/dsmon2 dist
 ```
 
 See [CHANGELOG.md](docs/CHANGELOG.md) for what changed in this version.

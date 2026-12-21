@@ -42,7 +42,7 @@
 ```json
 {
   "version": 3,
-  "provider": { "name": "dsmon2", "version": "2.4.3" },
+  "provider": { "name": "dsmon2", "version": "2.4.5" },
   "generated_at": "2026-09-15 10:42:00",
   "lang": "zh",
   "checking": false,
@@ -79,7 +79,7 @@
 | `service_status` | 字符串 | 服务状态指示，取值见 §7.4 |
 | `last_check_at` | 字符串｜null | 上次成功查询的时刻，**已格式化**（`%Y-%m-%d %H:%M:%S`）；客户端直接显示，不需要日期库 |
 | `last_check_sec` | 整数｜null | 距上次成功查询的秒数，供客户端判断数据新鲜度 |
-| `today_spend` | 对象｜null | 兼容字段：**第一个有当日消耗的账户**的金额（`platform`、`account_id`、`currency`、`amount`）。v3 客户端应读条目上的 `platforms[].today_spend`。算法是「当日第一条读数 − 最后一条」（与历史页的 `1d` 同一个滚动窗口），余额上升（充值）或当天只有一条读数时为 `null`——**没有可比的东西就不报数**，不拿 0 冒充 |
+| `today_spend` | 对象｜null | 兼容字段：**第一个有当日消耗的账户**的金额（`platform`、`account_id`、`currency`、`amount`）。v3 客户端应读条目上的 `platforms[].today_spend`。算法是「当日正增量累加」（与 `WIDGET.md` 及小工具一致；余额上升/续费不扣减，当天只有一条读数时为 `null`）——**没有可比的东西就不报数**，不拿 0 冒充 |
 | `platforms[].key` | 字符串 | 平台标识，与 §3 的 `platform` 列、目录里的平台 key **同一个值**；**同一 key 可以出现多次**，每次属于不同的 `account_id` |
 | `platforms[].account_id` | 字符串 | 账户标识，与 `config.json` 的 `accounts[].id`、`secure_settings.key` 同一个值；客户端用它做卡片 id，避免同平台多账户互相覆盖 |
 | `platforms[].account_name` | 字符串 | 账户名（设置页可改）；同平台只有一个账户时通常等于 `display` |

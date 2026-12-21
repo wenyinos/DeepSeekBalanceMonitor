@@ -2,6 +2,34 @@
 
 All notable changes to DeepSeek Balance Monitor are documented here.
 
+## Rust v2.4.5 (2026-12-22)
+
+### Changed
+
+- **Data correctness**: consumption rates are filtered per account so two accounts on one platform
+  no longer share readings; multi-currency spend uses the account's preferred currency; every
+  CodeArts/MiniMax window is recorded; subscription refreshes compute package day spend.
+- **Persistence and safety**: configuration writes use a unique temporary file, `sync_all` and a
+  Windows rename retry, merging by field ownership; backups are staged in a temporary directory and
+  atomically renamed; restores validate the key size, refuse the live state directory and roll back
+  on failure; subscription writes deduplicate around the supplied timestamp in a transaction; the
+  log rotates at 2 MiB and flattens newlines.
+- **Performance and networking**: `PRAGMA user_version` skips repeated migrations; missing history
+  indexes are added; HTTP clients are reused per proxy/timeout with 1 MiB JSON and 4 MiB HTML body
+  limits; the widget interface bounds request size, Host, concurrency and total time and caches the
+  serialized payload.
+- **Desktop widget**: the activity heat map is now 7 columns × 5 rows (five weeks); each package
+  window is one compact row; card padding and the title bar are tightened; balance status is inline
+  and a zero countdown no longer reads "now".
+- **Alerts and integration**: low-balance/package alerts are dispatched per account; an `unknown`
+  service status no longer overwrites the last known one; notifications use one worker and a bounded
+  queue; single-instance events, Windows autostart removal, tray registration and language switching
+  are fixed.
+- **Dependencies and release**: `ring` is replaced by `aws-lc-rs` throughout (with DSBM1 ciphertext
+  compatibility tests), rustls features are tightened; Debian/RPM packages require OpenGL/EGL and
+  recommend Vulkan; CI gains fmt + clippy gates, pinned Action SHAs, tag/version checks and a
+  glibc 2.36 assertion.
+
 ## Rust v2.4.3 (2026-12-11)
 
 ### Changed

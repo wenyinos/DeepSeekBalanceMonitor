@@ -1,4 +1,4 @@
-# DeepSeek 余额监控 2.4.3
+# DeepSeek 余额监控 2.4.5
 
 Windows 与 Linux 桌面应用：常驻系统托盘，替您盯着 DeepSeek 账户，以及其他它认识的平台。
 一个纯 Rust 应用、一份界面代码，两个平台共用。
@@ -16,6 +16,10 @@ Windows 上走 D3D12，每个进程常驻约 300 MB 工作集。OpenGL 不可用
 **2.4.3** OpenCode Go 改用 Console 自己的 Go 状态接口读取额度：`usedMicroCents` /
 `limitMicroCents` 是精确的微美分值，5 小时、每周、每月百分比都会保留小数。该内部接口不可用时
 直接回退公开接口的整数百分比，不再做本地推算；旧的插值精化模型已移除。
+
+**2.4.5** 是一次完整的可靠性与信息密度改进：按账户隔离的消耗历史、原子配置写入、更安全的
+备份/恢复、带响应大小上限的 HTTP 客户端复用、5 周活动热力图、每窗口单行的紧凑小工具排版，
+以及更严格的 CI 门禁。主程序与桌面小工具继续共用同一份载荷与文案。
 
 ![概览页与桌面小工具](assets/preview_overview.png)
 
@@ -77,7 +81,7 @@ Windows 上走 D3D12，每个进程常驻约 300 MB 工作集。OpenGL 不可用
 还附 `checksums-*.txt`，可核对 SHA256。
 
 **主程序与桌面小工具各是一个包**：可以只装主程序，也可以两个都装、分别升级。包内已声明应用所需的
-依赖：XWayland 与 Vulkan 为必需，简体中文字体为推荐；正常安装会自动拉齐字体，英文界面不装
+依赖：XWayland、OpenGL 与 EGL 为必需，Vulkan 仅在使用可选的 wgpu 渲染器时需要；简体中文字体为推荐；正常安装会自动拉齐字体，英文界面不装
 也能用。
 
 ## 首次运行
@@ -119,7 +123,7 @@ cargo run -p dsmon-ui --example widget_preview          # 开发时直接开小�
 工具链为 stable。Linux 包在 Debian 12 容器里构建，以保持 glibc 2.36 基线：
 
 ```bash
-packaging/build-packages.sh 2.4.3 arm64 target/release/dsmon2 dist
+packaging/build-packages.sh 2.4.5 arm64 target/release/dsmon2 dist
 ```
 
 本版本的变化见 [CHANGELOG_zh.md](docs/CHANGELOG_zh.md)。
