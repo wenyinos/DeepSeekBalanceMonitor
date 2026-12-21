@@ -3,9 +3,9 @@
   The desktop widget's own installer, built by .github/workflows/windows.yml:
 
     wix build packaging/windows/widget.wxs -arch x64 \
-      -d Version=2.1.4 -d ExePath=<absolute path to dsmon2-widget.exe> \
+      -d Version=2.4.5 -d ExePath=<absolute path to dsmon2-widget.exe> \
       -d IconPath=<absolute path to assets/app.ico> \
-      -o deepseek-balance-monitor-widget-2.1.4-windows-x64.msi
+      -o deepseek-balance-monitor-widget-2.4.5-windows-x64.msi
 
   It is a product of its own — its own UpgradeCode, its own entry under Apps &
   features — so it can be installed, upgraded and removed on its own. What it
@@ -43,7 +43,7 @@
 
     <ComponentGroup Id="Widget" Directory="INSTALLFOLDER">
       <Component Id="WidgetFiles" Guid="BA00BC15-24CF-494D-9C50-E8E12A248F9E">
-        <File Id="WidgetExecutable" Source="$(var.ExePath)" KeyPath="yes" />
+        <File Id="WidgetExecutable" Name="dsmon2-widget.exe" Source="$(var.ExePath)" KeyPath="yes" />
       </Component>
 
       <!-- Beside the application's own entry, in the same folder: the two are

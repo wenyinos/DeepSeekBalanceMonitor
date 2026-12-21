@@ -33,7 +33,7 @@ jobs:
       SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
       SIGNPATH_ORG_ID: ${{ vars.SIGNPATH_ORG_ID }}
       SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
-      SIGNING_CONFIGURED: ${{ secrets.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORG_ID != '' && vars.SIGNPATH_PROJECT_SLUG != '' }}
+      SIGNING_CONFIGURED: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORG_ID != '' && vars.SIGNPATH_PROJECT_SLUG != '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -158,10 +158,17 @@ jobs:
             $signed = Get-ChildItem "signed-exe" `
               -Filter "${{ steps.version.outputs.asset }}.exe" -File -Recurse |
               Select-Object -First 1
-            if ($signed) {
-              Copy-Item $signed.FullName $exe -Force
-              Write-Host "the installer wraps the signed executable"
+            if (-not $signed) {
+              throw "no signed executable was found in signed-exe"
             }
+            Copy-Item $signed.FullName $exe -Force
+            Write-Host "the installer wraps the signed executable"
+            $signature = Get-AuthenticodeSignature $exe
+            if ($signature.Status -ne 'Valid') {
+              throw "the signed executable is not validly signed: $($signature.Status)"
+            }
+          } elseif ($env:SIGNING_CONFIGURED -eq 'true') {
+            throw "signing is configured but signed-exe was not produced"
           } else {
             Write-Host "signing is not configured; the installer wraps the unsigned executable"
           }
@@ -202,10 +209,17 @@ jobs:
             $signed = Get-ChildItem "signed-msi" `
               -Filter "${{ steps.version.outputs.asset }}.msi" -File -Recurse |
               Select-Object -First 1
-            if ($signed) {
-              Copy-Item $signed.FullName $msi -Force
-              Write-Host "using the signed installer"
+            if (-not $signed) {
+              throw "no signed installer was found in signed-msi"
             }
+            Copy-Item $signed.FullName $msi -Force
+            Write-Host "using the signed installer"
+            $signature = Get-AuthenticodeSignature $msi
+            if ($signature.Status -ne 'Valid') {
+              throw "the signed installer is not validly signed: $($signature.Status)"
+            }
+          } elseif ($env:SIGNING_CONFIGURED -eq 'true') {
+            throw "signing is configured but signed-msi was not produced"
           }
 
       # The widget is a product of its own — its own MSI, its own entry under
@@ -220,10 +234,17 @@ jobs:
             $signed = Get-ChildItem "signed-widget" `
               -Filter "${{ steps.version.outputs.widget }}.exe" -File -Recurse |
               Select-Object -First 1
-            if ($signed) {
-              Copy-Item $signed.FullName $widget -Force
-              Write-Host "the installer wraps the signed widget"
+            if (-not $signed) {
+              throw "no signed widget executable was found in signed-widget"
             }
+            Copy-Item $signed.FullName $widget -Force
+            Write-Host "the installer wraps the signed widget"
+            $signature = Get-AuthenticodeSignature $widget
+            if ($signature.Status -ne 'Valid') {
+              throw "the signed widget executable is not validly signed: $($signature.Status)"
+            }
+          } elseif ($env:SIGNING_CONFIGURED -eq 'true') {
+            throw "signing is configured but signed-widget was not produced"
           } else {
             Write-Host "signing is not configured; the installer wraps the unsigned widget"
           }
@@ -264,10 +285,17 @@ jobs:
             $signed = Get-ChildItem "signed-widget-msi" `
               -Filter "${{ steps.version.outputs.widget }}.msi" -File -Recurse |
               Select-Object -First 1
-            if ($signed) {
-              Copy-Item $signed.FullName $msi -Force
-              Write-Host "using the signed widget installer"
+            if (-not $signed) {
+              throw "no signed widget installer was found in signed-widget-msi"
             }
+            Copy-Item $signed.FullName $msi -Force
+            Write-Host "using the signed widget installer"
+            $signature = Get-AuthenticodeSignature $msi
+            if ($signature.Status -ne 'Valid') {
+              throw "the signed widget installer is not validly signed: $($signature.Status)"
+            }
+          } elseif ($env:SIGNING_CONFIGURED -eq 'true') {
+            throw "signing is configured but signed-widget-msi was not produced"
           }
 
       - name: Write the checksums
