@@ -244,6 +244,8 @@ mod platform {
     pub struct Handle {
         icon: TrayIcon,
         toggle: MenuItem,
+        open: MenuItem,
+        quit: MenuItem,
         lang: Mutex<String>,
         visible: AtomicBool,
     }
@@ -281,6 +283,10 @@ mod platform {
         fn relabel(&self, lang: &str) {
             self.toggle
                 .set_text(toggle_label(lang, self.visible.load(Ordering::Relaxed)));
+            self.open
+                .set_text(crate::i18n::tr(lang, "widget_start_app"));
+            self.quit.set_text(crate::i18n::tr(lang, "quit"));
+            let _ = self.icon.set_tooltip(Some(title(lang)));
         }
     }
 
@@ -321,6 +327,8 @@ mod platform {
         Ok(Handle {
             icon,
             toggle,
+            open,
+            quit,
             lang: Mutex::new(lang.to_owned()),
             visible: AtomicBool::new(true),
         })

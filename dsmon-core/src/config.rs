@@ -5,10 +5,16 @@
 //! that swallowed unknown keys. New fields cover the widget and window state.
 
 use std::collections::BTreeMap;
+use std::io::Write;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
 use crate::paths;
+
+/// Makes every temporary configuration file's name unique within its process,
+/// so a slow write and a second one never share a path.
+static TEMPORARY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// Alert policy for a low balance.
 pub const ALERT_MODES: [&str; 3] = ["never", "always", "once"];
@@ -327,58 +333,156 @@ fn default_true() -> bool {
 }
 
 impl AppConfig {
+    /// Reads the configuration, keeping only `NotFound` as "no file yet".
+    ///
+    /// Any other I/O failure is logged and returned as an error, so a writer
+    /// that reads before modifying never mistakes an unreadable file for an
+    /// empty one and overwrites the user's settings. [`Self::load`] stays the
+    /// forgiving reader for the rest of the program.
+    pub fn try_load() -> Result<Self, String> {
+        let path = paths::config_file();
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::default());
+            }
+            Err(error) => {
+                let message = format!(
+                    "The configuration {} could not be read: {error}",
+                    path.display()
+                );
+                let _ = crate::storage::log_line(&message);
+                return Err(message);
+            }
+        };
+
+        match serde_json::from_str::<Self>(&text) {
+            Ok(mut config) => {
+                config.normalize();
+                Ok(config)
+            }
+            Err(_) => {
+                let mut backup = path.clone();
+                backup.set_extension("json.corrupt");
+                let _ = std::fs::rename(&path, &backup);
+                Ok(Self::default())
+            }
+        }
+    }
+
     /// Reads the configuration.
     ///
     /// A missing file yields the defaults. A file that fails to parse is
     /// renamed to `config.json.corrupt` first, so the broken content is
     /// preserved for the user instead of being silently overwritten.
     pub fn load() -> Self {
-        let path = paths::config_file();
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(_) => return Self::default(),
-        };
-
-        match serde_json::from_str::<Self>(&text) {
-            Ok(mut config) => {
-                config.normalize();
-                config
-            }
-            Err(_) => {
-                let mut backup = path.clone();
-                backup.set_extension("json.corrupt");
-                let _ = std::fs::rename(&path, &backup);
-                Self::default()
-            }
-        }
+        Self::try_load().unwrap_or_default()
     }
 
-    /// Writes the configuration, creating the directory if needed.
+    /// Writes the configuration as the application.
     ///
-    /// The file is written beside itself and moved into place, because a second
-    /// reader now exists: the desktop widget re-reads this file while the
-    /// settings page writes it. A reader that catches a half-written file gets
-    /// no parse, and [`Self::load`] answers a file that does not parse by
-    /// renaming it to `config.json.corrupt` and falling back to the defaults —
-    /// so an unlucky overlap would silently throw the user's settings away.
-    /// A rename within one directory is atomic: the file a reader opens is
-    /// either the old one or the new one, never a partial one.
+    /// The widget's own runtime fields are taken from the file on disk rather
+    /// than from this copy: the two programs share the file, and the widget's
+    /// position, size, pin and collapse state must not be rolled back by a
+    /// settings save that happened before the widget wrote them.
+    ///
+    /// The widget process still calls `save()` today; it is recognised by its
+    /// executable name and routed to [`Self::save_from_widget`] so its own
+    /// writes keep working without changing every call site.
     pub fn save(&self) -> Result<(), String> {
-        paths::ensure_dir(&paths::config_dir()).map_err(|error| error.to_string())?;
+        if running_as_widget() {
+            return self.save_from_widget();
+        }
+        let mut merged = Self::try_load()?;
+        merged.overlay_application_from(self);
+        merged.normalize();
+        write_config(&merged)
+    }
 
-        let mut normalized = self.clone();
-        normalized.normalize();
+    /// Writes the configuration as the desktop widget.
+    ///
+    /// Only the fields the widget owns are taken from this copy. Everything
+    /// the application owns — accounts, thresholds, theme, language, the
+    /// enable switch — comes from the file on disk, so the widget's own view
+    /// of the configuration can never overwrite an edit made in the main
+    /// window.
+    pub fn save_from_widget(&self) -> Result<(), String> {
+        let mut merged = Self::try_load()?;
+        merged.overlay_widget_from(self);
+        merged.normalize();
+        write_config(&merged)
+    }
 
-        let text = serde_json::to_string_pretty(&normalized).map_err(|error| error.to_string())?;
-        let path = paths::config_file();
-        let mut temporary = path.clone();
-        temporary.set_file_name("config.json.tmp");
+    /// Field ownership for the cross-process read-modify-write merge:
+    ///
+    /// Application-owned: `interval_minutes`, `threshold_yuan`,
+    /// `threshold_package_percent`, `ui_language`, `auto_start`, `accounts`,
+    /// `alert_mode`, `api_alert_enabled`, `brisk_threshold_yuan`,
+    /// `brisk_package_percent`, `peak_alert_enabled`, `quota_alert_enabled`,
+    /// `update_check_enabled`, `retention_days`, `export_path`, `http_proxy`,
+    /// `proxy_enabled`, `theme`, `icon_colors`, `icon_stroke`,
+    /// `quiet_hours_enabled`, `quiet_hours_start`, `quiet_hours_end`,
+    /// `billing_day_command_code`, `window_size`, `window_pos`,
+    /// `tray_hint_shown`.
+    ///
+    /// Widget-owned runtime state (kept from disk by an application save):
+    /// `widget_pos`, `widget_window_size`, `widget_always_on_top`,
+    /// `widget_collapsed_platforms`, `widget_size`, `widget_opacity`,
+    /// `widget_show_trend`, `widget_auto_start`.
+    ///
+    /// Shared, latest write wins: `widget_enabled` (the application's tray
+    /// toggle and the widget's close button both write it) and `ui_theme` (the
+    /// application's scheme switch and the widget's theme button both write
+    /// it).
+    fn overlay_application_from(&mut self, source: &Self) {
+        self.interval_minutes = source.interval_minutes;
+        self.threshold_yuan = source.threshold_yuan;
+        self.threshold_package_percent = source.threshold_package_percent;
+        self.ui_language = source.ui_language.clone();
+        self.auto_start = source.auto_start;
+        self.accounts = source.accounts.clone();
+        self.alert_mode = source.alert_mode.clone();
+        self.api_alert_enabled = source.api_alert_enabled;
+        self.brisk_threshold_yuan = source.brisk_threshold_yuan;
+        self.brisk_package_percent = source.brisk_package_percent;
+        self.peak_alert_enabled = source.peak_alert_enabled;
+        self.quota_alert_enabled = source.quota_alert_enabled;
+        self.update_check_enabled = source.update_check_enabled;
+        self.retention_days = source.retention_days;
+        self.export_path = source.export_path.clone();
+        self.http_proxy = source.http_proxy.clone();
+        self.proxy_enabled = source.proxy_enabled;
+        self.ui_theme = source.ui_theme.clone();
+        self.theme = source.theme.clone();
+        self.icon_colors = source.icon_colors.clone();
+        self.icon_stroke = source.icon_stroke;
+        self.widget_enabled = source.widget_enabled;
+        self.widget_size = source.widget_size.clone();
+        self.widget_opacity = source.widget_opacity;
+        self.widget_show_trend = source.widget_show_trend;
+        self.widget_auto_start = source.widget_auto_start;
+        self.quiet_hours_enabled = source.quiet_hours_enabled;
+        self.quiet_hours_start = source.quiet_hours_start;
+        self.quiet_hours_end = source.quiet_hours_end;
+        self.billing_day_command_code = source.billing_day_command_code;
+        self.window_size = source.window_size;
+        self.window_pos = source.window_pos;
+        self.tray_hint_shown = source.tray_hint_shown;
+    }
 
-        std::fs::write(&temporary, text).map_err(|error| error.to_string())?;
-        std::fs::rename(&temporary, &path).map_err(|error| {
-            let _ = std::fs::remove_file(&temporary);
-            error.to_string()
-        })
+    /// The widget's half of the merge; see [`Self::overlay_application_from`].
+    ///
+    /// `ui_theme` and `widget_enabled` are the two fields both programs write
+    /// (the widget's theme button and close button); everything else here is
+    /// the widget's own runtime state.
+    fn overlay_widget_from(&mut self, source: &Self) {
+        self.ui_theme = source.ui_theme.clone();
+        self.widget_enabled = source.widget_enabled;
+        self.widget_opacity = source.widget_opacity;
+        self.widget_always_on_top = source.widget_always_on_top;
+        self.widget_pos = source.widget_pos;
+        self.widget_collapsed_platforms = source.widget_collapsed_platforms.clone();
+        self.widget_window_size = source.widget_window_size;
     }
 
     /// Clamps numeric fields into range and replaces unknown enum values with
@@ -410,12 +514,24 @@ impl AppConfig {
             .retention_days
             .clamp(MIN_RETENTION_DAYS, MAX_RETENTION_DAYS);
 
-        self.widget_window_size = self.widget_window_size.map(|[width, height]| {
-            [
-                width.clamp(MIN_WIDGET_WIDTH, MAX_WIDGET_WIDTH),
-                height.clamp(MIN_WIDGET_HEIGHT, MAX_WIDGET_HEIGHT),
-            ]
-        });
+        self.widget_pos = self
+            .widget_pos
+            .filter(|[x, y]| x.is_finite() && y.is_finite());
+        self.widget_window_size = self
+            .widget_window_size
+            .filter(|[width, height]| width.is_finite() && height.is_finite())
+            .map(|[width, height]| {
+                [
+                    width.clamp(MIN_WIDGET_WIDTH, MAX_WIDGET_WIDTH),
+                    height.clamp(MIN_WIDGET_HEIGHT, MAX_WIDGET_HEIGHT),
+                ]
+            });
+        self.window_size = self
+            .window_size
+            .filter(|[width, height]| width.is_finite() && height.is_finite());
+        self.window_pos = self
+            .window_pos
+            .filter(|[x, y]| x.is_finite() && y.is_finite());
 
         if !self.widget_opacity.is_finite() {
             self.widget_opacity = default_widget_opacity();
@@ -447,7 +563,97 @@ impl AppConfig {
         self.billing_day_command_code = self.billing_day_command_code.clamp(1, MAX_BILLING_DAY);
         self.quiet_hours_start = self.quiet_hours_start.min(23);
         self.quiet_hours_end = self.quiet_hours_end.min(23);
+
+        for account in &mut self.accounts {
+            if let Some(day) = account.billing_day.as_mut() {
+                *day = (*day).clamp(1, MAX_BILLING_DAY);
+            }
+            let ceiling = match crate::catalog::find(&account.platform) {
+                Some(meta) if meta.mode == crate::catalog::Mode::Package => MAX_LINE_PERCENT,
+                _ => MAX_THRESHOLD_YUAN,
+            };
+            if !account.alert_threshold.is_finite() || account.alert_threshold < 0.0 {
+                account.alert_threshold = 0.0;
+            }
+            account.alert_threshold = account.alert_threshold.min(ceiling);
+            if !account.monthly_budget.is_finite() || account.monthly_budget < 0.0 {
+                account.monthly_budget = 0.0;
+            }
+        }
     }
+}
+
+/// Whether this process is the desktop widget.
+///
+/// The two binaries have fixed names (`dsmon2` and `dsmon2-widget`), so the
+/// widget is recognised by its executable's stem. Anything that cannot be told
+/// apart is treated as the application.
+fn running_as_widget() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|path| path.file_stem().map(|stem| stem.to_owned()))
+        .and_then(|stem| {
+            stem.to_str()
+                .map(|stem| stem.eq_ignore_ascii_case("dsmon2-widget"))
+        })
+        .unwrap_or(false)
+}
+
+/// Writes a normalized configuration atomically, beside itself and then into
+/// place.
+///
+/// A rename within one directory is atomic: the file a reader opens is either
+/// the old one or the new one, never a partial one. The temporary file carries
+/// the process id and a sequence number so two writers never share a path, and
+/// is synced before the rename. On Windows a rename can briefly fail while
+/// another process reads the target, so it is retried a few times before
+/// giving up.
+fn write_config(config: &AppConfig) -> Result<(), String> {
+    paths::ensure_dir(&paths::config_dir()).map_err(|error| error.to_string())?;
+
+    let text = serde_json::to_string_pretty(config).map_err(|error| error.to_string())?;
+    let path = paths::config_file();
+    let sequence = TEMPORARY_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let temporary =
+        path.with_file_name(format!("config.json.{}.{sequence}.tmp", std::process::id()));
+
+    let result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        rename_into_place(&temporary, &path)
+    })();
+
+    result.map_err(|error| {
+        let _ = std::fs::remove_file(&temporary);
+        format!("the configuration could not be written: {error}")
+    })
+}
+
+#[cfg(windows)]
+fn rename_into_place(temporary: &std::path::Path, path: &std::path::Path) -> std::io::Result<()> {
+    let mut last = None;
+    match std::fs::rename(temporary, path) {
+        Ok(()) => return Ok(()),
+        Err(error) => last = Some(error),
+    }
+    for _ in 0..5 {
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        match std::fs::rename(temporary, path) {
+            Ok(()) => return Ok(()),
+            Err(error) => last = Some(error),
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("the rename failed")))
+}
+
+#[cfg(not(windows))]
+fn rename_into_place(temporary: &std::path::Path, path: &std::path::Path) -> std::io::Result<()> {
+    std::fs::rename(temporary, path)
 }
 
 #[cfg(test)]
@@ -544,7 +750,6 @@ mod tests {
     fn saving_leaves_a_whole_file_and_no_leftovers() {
         let _guard = crate::test_support::state_in_a_scratch_directory();
         let dir = paths::config_dir();
-        let _ = std::fs::remove_dir_all(&dir);
 
         let mut config = AppConfig::default();
         config.interval_minutes = 42;
@@ -558,13 +763,14 @@ mod tests {
             .expect("the directory exists")
             .filter_map(|entry| entry.ok())
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| name.ends_with(".tmp"))
+            .filter(|name| name.starts_with("config.json.") && name.ends_with(".tmp"))
             .collect();
         assert!(
             leftovers.is_empty(),
             "temporary files left behind: {leftovers:?}"
         );
 
-        let _ = std::fs::remove_dir_all(&dir);
+        // The config directory is shared by every test in this process, so it
+        // is never removed here (a concurrent test may be using it).
     }
 }

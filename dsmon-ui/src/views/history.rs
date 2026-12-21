@@ -259,7 +259,7 @@ fn status_band(ui: &mut egui::Ui, view: &View<'_>, records: &[HistoryRecord]) ->
     let mut caption = dsmon_core::history::availability_percent(&spans)
         .map(|percent| {
             format!(
-                "{} {}%",
+                "{} {}",
                 view.text("availability_label"),
                 dsmon_core::history::format_percent(percent)
             )

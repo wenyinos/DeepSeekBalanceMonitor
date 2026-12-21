@@ -239,8 +239,11 @@ mod windows_impl {
             return Ok(());
         }
 
-        unsafe { RegDeleteValueW(key, wide(program.value_name()).as_ptr()) };
+        let status = unsafe { RegDeleteValueW(key, wide(program.value_name()).as_ptr()) };
         unsafe { RegCloseKey(key) };
+        if status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND {
+            return Err(format!("the entry could not be removed ({status})"));
+        }
         Ok(())
     }
 
@@ -272,7 +275,7 @@ mod windows_impl {
                 &mut size,
             )
         };
-        if status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND {
+        if status != ERROR_SUCCESS {
             unsafe { RegCloseKey(key) };
             return None;
         }

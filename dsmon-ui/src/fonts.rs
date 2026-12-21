@@ -12,7 +12,7 @@ use egui::{FontData, FontDefinitions, FontFamily};
 /// `FontFamily::Name(DIGITS_FAMILY.into())`.
 pub const DIGITS_FAMILY: &str = "Digits";
 
-const DIGITS_FONT: &[u8] = include_bytes!("../../assets/font/ShareTech-Regular.ttf");
+const DIGITS_FONT: &[u8] = dsmon_core::icon::DIGITS_FONT;
 
 /// The font for text this interface paints itself, as the card buttons do.
 pub fn ui_font(size: f32) -> egui::FontId {
@@ -43,11 +43,15 @@ pub fn install(ctx: &egui::Context) {
             }),
         );
         for family in [FontFamily::Proportional, FontFamily::Monospace] {
-            fonts
-                .families
-                .entry(family)
-                .or_default()
-                .insert(0, "system-ui".to_owned());
+            let list = fonts.families.entry(family.clone()).or_default();
+            if family == FontFamily::Proportional {
+                list.insert(0, "system-ui".to_owned());
+            } else {
+                // The embedded monospace face must stay first: inserting the
+                // proportional system face here breaks digit alignment. It is
+                // only a fallback for the Chinese text inside the same line.
+                list.push("system-ui".to_owned());
+            }
         }
     }
 
@@ -64,7 +68,11 @@ pub fn install(ctx: &egui::Context) {
 #[cfg(target_os = "linux")]
 fn load_system_font() -> Option<(Vec<u8>, u32)> {
     let output = std::process::Command::new("fc-match")
-        .args(["-f", "%{file}\n%{index}\n", "sans-serif:lang=zh-cn"])
+        .args([
+            "-f",
+            "%{file}\n%{index}\n",
+            "sans-serif:lang=zh-cn:scalable=true",
+        ])
         .output()
         .ok()?;
     if !output.status.success() {

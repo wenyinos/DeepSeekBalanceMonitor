@@ -381,7 +381,7 @@ pub(crate) fn readable_on(fill: Color32) -> Color32 {
 fn relative_luminance(color: Color32) -> f32 {
     fn channel(value: u8) -> f32 {
         let value = value as f32 / 255.0;
-        if value <= 0.03928 {
+        if value <= 0.04045 {
             value / 12.92
         } else {
             ((value + 0.055) / 1.055).powf(2.4)

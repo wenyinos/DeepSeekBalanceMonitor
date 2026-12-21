@@ -142,13 +142,14 @@ impl TrayHandle {
         let _ = self.handle.update(move |tray| tray.widget = shown);
     }
 
-    /// Whether the desktop is showing the icon.
+    /// Whether the bus still accepts updates for the icon.
     ///
-    /// Nothing to ask here: the item travels over the bus from the moment the
-    /// tray is built, and whether a panel then puts it on screen is the panel's
-    /// business, not something this side is told about.
+    /// ksni does not expose the StatusNotifierWatcher's registration state
+    /// directly. A successful update at least says the service is still alive;
+    /// a failed one means the icon can no longer be trusted as present, which
+    /// is the answer the window-hiding logic needs.
     pub fn is_registered(&self) -> bool {
-        true
+        self.handle.update(|_| {}).is_ok()
     }
 }
 

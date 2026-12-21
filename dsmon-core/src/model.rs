@@ -130,11 +130,15 @@ pub struct QuotaWindow {
 impl QuotaWindow {
     /// From a share of the window, which is what most providers report.
     pub fn from_percent(usage_percent: f64, reset_in_sec: i64) -> Self {
-        let usage_percent = usage_percent.clamp(0.0, 100.0);
+        let usage_percent = if usage_percent.is_nan() {
+            0.0
+        } else {
+            usage_percent.clamp(0.0, 100.0)
+        };
         Self {
             usage_percent,
             percent_remaining: (100.0 - usage_percent).max(0.0),
-            reset_in_sec,
+            reset_in_sec: reset_in_sec.max(0),
             used: None,
             cap: None,
         }
@@ -142,8 +146,8 @@ impl QuotaWindow {
 
     /// From a pool of money spent out of a total.
     pub fn from_pool(used: f64, cap: f64, reset_in_sec: i64) -> Self {
-        let used = used.max(0.0);
-        let cap = cap.max(0.0);
+        let used = if used.is_finite() { used.max(0.0) } else { 0.0 };
+        let cap = if cap.is_finite() { cap.max(0.0) } else { 0.0 };
         let used = used.min(cap);
         let usage_percent = if cap > 0.0 {
             (used / cap * 100.0).clamp(0.0, 100.0)
@@ -154,7 +158,7 @@ impl QuotaWindow {
         Self {
             usage_percent,
             percent_remaining: (100.0 - usage_percent).max(0.0),
-            reset_in_sec,
+            reset_in_sec: reset_in_sec.max(0),
             used: Some(used),
             cap: Some(cap),
         }
@@ -292,10 +296,19 @@ where
     match serde_json::Value::deserialize(deserializer)? {
         serde_json::Value::Number(number) => number
             .as_f64()
-            .ok_or_else(|| D::Error::custom("expected numeric value")),
-        serde_json::Value::String(text) => text
-            .parse::<f64>()
-            .map_err(|_| D::Error::custom("expected numeric string")),
+            .filter(|value| value.is_finite())
+            .ok_or_else(|| D::Error::custom("expected finite numeric value")),
+        serde_json::Value::String(text) => {
+            let value = text
+                .trim()
+                .parse::<f64>()
+                .map_err(|_| D::Error::custom("expected numeric string"))?;
+            if value.is_finite() {
+                Ok(value)
+            } else {
+                Err(D::Error::custom("expected finite numeric string"))
+            }
+        }
         other => Err(D::Error::custom(format!(
             "expected number or numeric string, got {other}"
         ))),
@@ -312,12 +325,20 @@ where
         serde_json::Value::Null => Ok(None),
         serde_json::Value::Number(number) => number
             .as_f64()
-            .ok_or_else(|| D::Error::custom("expected numeric value"))
-            .map(Some),
-        serde_json::Value::String(text) => text
-            .parse::<f64>()
+            .filter(|value| value.is_finite())
             .map(Some)
-            .map_err(|_| D::Error::custom("expected numeric string")),
+            .ok_or_else(|| D::Error::custom("expected finite numeric value")),
+        serde_json::Value::String(text) => {
+            let value = text
+                .trim()
+                .parse::<f64>()
+                .map_err(|_| D::Error::custom("expected numeric string"))?;
+            if value.is_finite() {
+                Ok(Some(value))
+            } else {
+                Err(D::Error::custom("expected finite numeric string"))
+            }
+        }
         other => Err(D::Error::custom(format!(
             "expected number or numeric string, got {other}"
         ))),
@@ -391,5 +412,45 @@ mod tests {
         let info = &parsed.balance_infos[0];
         assert_eq!(info.currency, "CNY");
         assert_eq!(info.total_balance.parse::<f64>().unwrap(), 12.34);
+    }
+
+    #[test]
+    fn trims_numeric_strings_and_rejects_non_finite_values() {
+        let payload = r#"{"credits":{"monthlyCredits":" 150.5 "},"windowLimits":{}}"#;
+        let parsed: CommandCodeApiResponse = serde_json::from_str(payload).unwrap();
+        assert_eq!(parsed.credits.monthly_credits, Some(150.5));
+
+        for text in ["NaN", "inf", "-inf", "Infinity", "1e999"] {
+            let payload =
+                format!(r#"{{"credits":{{"monthlyCredits":"{text}"}},"windowLimits":{{}}}}"#);
+            assert!(
+                serde_json::from_str::<CommandCodeApiResponse>(&payload).is_err(),
+                "{text} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn quota_windows_guard_non_finite_and_negative_inputs() {
+        let percent = QuotaWindow::from_percent(f64::NAN, -5);
+        assert_eq!(percent.usage_percent, 0.0);
+        assert_eq!(percent.percent_remaining, 100.0);
+        assert_eq!(percent.reset_in_sec, 0);
+
+        let infinite = QuotaWindow::from_percent(f64::INFINITY, 10);
+        assert_eq!(infinite.usage_percent, 100.0);
+        assert_eq!(infinite.percent_remaining, 0.0);
+
+        let pool = QuotaWindow::from_pool(f64::NAN, f64::INFINITY, -1);
+        assert_eq!(pool.usage_percent, 0.0);
+        assert_eq!(pool.used, Some(0.0));
+        assert_eq!(pool.cap, Some(0.0));
+        assert_eq!(pool.reset_in_sec, 0);
+
+        let overused = QuotaWindow::from_pool(-10.0, 5.0, -2);
+        assert_eq!(overused.usage_percent, 0.0);
+        assert_eq!(overused.used, Some(0.0));
+        assert_eq!(overused.cap, Some(5.0));
+        assert_eq!(overused.reset_in_sec, 0);
     }
 }

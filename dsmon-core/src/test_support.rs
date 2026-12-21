@@ -2,12 +2,11 @@
 //!
 //! One thing has to be arranged before any test runs: the directories a test
 //! writes to have to be its own. The application reaches its key file, its
-//! database and its log through `paths::*`, all of which read the environment,
-//! so pointing the environment at a scratch directory is what keeps a run of
-//! the suite out of the directories of the machine it runs on — a key left
-//! behind there is not only clutter, it takes the place of the key a database
-//! needs, since the move out of the earlier build's directory skips a file that
-//! is already in place.
+//! database and its log through `paths::*`, so pointing those at a scratch
+//! directory is what keeps a run of the suite out of the directories of the
+//! machine it runs on — a key left behind there is not only clutter, it takes
+//! the place of the key a database needs, since the move out of the earlier
+//! build's directory skips a file that is already in place.
 
 use std::sync::{MutexGuard, Once};
 
@@ -16,20 +15,16 @@ use std::sync::{MutexGuard, Once};
 ///
 /// Every test that looks at a path calls this first, so that the redirection
 /// cannot land in the middle of one of their comparisons: `Once` settles it
-/// before any of them goes on.
+/// before any of them goes on. The root is installed in `paths::TEST_ROOT`,
+/// not in the process environment, so parallel tests never observe a half-set
+/// environment.
 pub fn state_in_a_scratch_directory() {
     static ONCE: Once = Once::new();
 
     ONCE.call_once(|| {
         let scratch = std::env::temp_dir().join(format!("dsmon-tests-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&scratch);
-
-        // Linux reads the XDG variables, Windows reads its own; HOME is set as
-        // well, since it is what the XDG ones fall back to.
-        std::env::set_var("HOME", scratch.join("home"));
-        std::env::set_var("XDG_STATE_HOME", scratch.join("state"));
-        std::env::set_var("XDG_CONFIG_HOME", scratch.join("config"));
-        std::env::set_var("APPDATA", scratch.join("appdata"));
+        let _ = crate::paths::set_test_root(scratch);
 
         // And then the directories themselves, here and now, while one thread
         // runs this and no other test has started looking: a `create_dir_all`
@@ -37,7 +32,7 @@ pub fn state_in_a_scratch_directory() {
         // specified" for a directory another thread is busy creating. Made
         // here, the tests that follow find them already there.
         for directory in [crate::paths::state_dir(), crate::paths::config_dir()] {
-            let _ = std::fs::create_dir_all(&directory);
+            let _ = crate::paths::ensure_dir(&directory);
         }
     });
 }

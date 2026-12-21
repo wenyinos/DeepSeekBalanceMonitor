@@ -14,8 +14,13 @@ use std::path::Path;
 
 use crate::paths;
 
-/// The files this build keeps, in the state directory.
-const STATE_FILES: [&str; 3] = ["dsmon.db", ".dsmon.db.initialized", ".secure_settings.key"];
+/// The files this build keeps, in the state directory. The key goes first so
+/// it is in place before anything that needs it.
+const STATE_FILES: [&str; 3] = [".secure_settings.key", "dsmon.db", ".dsmon.db.initialized"];
+
+/// The database and the two files a WAL-mode connection may leave beside it.
+/// They travel together: moving only the main file would lose recent writes.
+const DATABASE_FILES: [&str; 3] = ["dsmon.db", "dsmon.db-wal", "dsmon.db-shm"];
 
 /// The file this build keeps in the configuration directory, which the earlier
 /// build also keeps one of under the same name.
@@ -33,10 +38,29 @@ const ONLY_THIS_BUILD: [&str; 3] = [
 /// shared one. Does nothing when they are not, or when they are already here.
 pub fn earlier_files() -> Result<(), String> {
     let mut moved = Vec::new();
+    let earlier_state = paths::earlier_state_dir();
+    let state = paths::state_dir();
 
+    // `.secure_settings.key` is first in `STATE_FILES`, so it is in place
+    // before the database that needs it to decrypt its secrets.
     for name in STATE_FILES {
-        let from = paths::earlier_state_dir().join(name);
-        if move_file(&from, &paths::state_dir().join(name))? {
+        if name == "dsmon.db" {
+            // The database and its WAL companions are one unit: when the
+            // target has no database at all, all three travel together (each
+            // only if it exists).
+            if !paths::history_db_file().exists() {
+                for database_file in DATABASE_FILES {
+                    if move_file(
+                        &earlier_state.join(database_file),
+                        &state.join(database_file),
+                    )? {
+                        moved.push(database_file);
+                    }
+                }
+            }
+            continue;
+        }
+        if move_file(&earlier_state.join(name), &state.join(name))? {
             moved.push(name);
         }
     }
@@ -74,10 +98,59 @@ fn move_file(from: &Path, to: &Path) -> Result<bool, String> {
     }
 
     // A rename cannot cross a filesystem boundary, which is what a state
-    // directory of its own may well be on.
-    std::fs::copy(from, to).map_err(|error| format!("{}: {error}", from.display()))?;
-    std::fs::remove_file(from).map_err(|error| error.to_string())?;
+    // directory of its own may well be on. Copying straight onto the target
+    // would leave a half-written file if the copy failed, so it goes to a
+    // temporary name beside the target, is synced, and is only then renamed
+    // into place; the source is removed last.
+    let mut temporary = to.as_os_str().to_owned();
+    temporary.push(".tmp");
+    let temporary = std::path::PathBuf::from(temporary);
+    let _ = std::fs::remove_file(&temporary);
+    let result = copy_to_temporary(from, &temporary).and_then(|()| {
+        std::fs::rename(&temporary, to)?;
+        std::fs::remove_file(from)
+    });
+
+    result.map_err(|error| {
+        let _ = std::fs::remove_file(&temporary);
+        format!("{}: {error}", from.display())
+    })?;
     Ok(true)
+}
+
+/// Copies `from` to a fresh temporary file beside its destination and syncs
+/// it. The key file keeps owner-only permissions.
+fn copy_to_temporary(from: &Path, temporary: &Path) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let private = from
+        .file_name()
+        .is_some_and(|name| name == ".secure_settings.key");
+    let mut source = std::fs::File::open(from)?;
+    let mut target = create_private_file(temporary, private)?;
+    std::io::copy(&mut source, &mut target)?;
+    target.flush()?;
+    target.sync_all()
+}
+
+#[cfg(unix)]
+fn create_private_file(path: &Path, private: bool) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    if private {
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+#[cfg(not(unix))]
+fn create_private_file(path: &Path, _private: bool) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
 }
 
 /// Whether the file is this build's configuration rather than the earlier

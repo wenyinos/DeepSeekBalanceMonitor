@@ -185,6 +185,15 @@ mod platform {
         event: HANDLE,
     }
 
+    impl Drop for Claim {
+        fn drop(&mut self) {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.event);
+                windows_sys::Win32::Foundation::CloseHandle(self._mutex);
+            }
+        }
+    }
+
     /// Windows handles are plain pointers; a claim is used from one thread only.
     unsafe impl Send for Claim {}
 
@@ -200,16 +209,20 @@ mod platform {
             return Ok(None);
         }
 
-        let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, wide(names.mutex).as_ptr()) };
-        let already_running = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        let (mutex, already_running) = unsafe {
+            let mutex = CreateMutexW(std::ptr::null(), 0, wide(names.mutex).as_ptr());
+            // Read the error before the temporary wide string is dropped: a
+            // later allocation is allowed to overwrite the thread's last error.
+            (mutex, GetLastError() == ERROR_ALREADY_EXISTS)
+        };
         if mutex.is_null() {
             return Ok(None);
         }
 
         if already_running {
-            // Keep the event handle until it has been set; dropping it closes
-            // it, which would make the set meaningless.
-            unsafe { SetEvent(event) };
+            // The running copy is asked to show itself by `ask_to_show`; a
+            // quiet start (login) never gets here. Close both handles and let
+            // the caller decide.
             unsafe { windows_sys::Win32::Foundation::CloseHandle(event) };
             unsafe { windows_sys::Win32::Foundation::CloseHandle(mutex) };
             return Err(());
@@ -236,9 +249,19 @@ mod platform {
         })))
     }
 
-    /// Nothing to ask for: the event was set while claiming.
-    pub fn ask_to_show(_names: Names) -> Result<(), String> {
-        Ok(())
+    /// Asks the copy that holds the mutex to raise its window.
+    pub fn ask_to_show(names: Names) -> Result<(), String> {
+        let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, wide(names.event).as_ptr()) };
+        if event.is_null() {
+            return Err("the show event could not be opened".to_owned());
+        }
+        let set = unsafe { SetEvent(event) };
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(event) };
+        if set == 0 {
+            Err("the show event could not be signalled".to_owned())
+        } else {
+            Ok(())
+        }
     }
 
     fn wide(text: &str) -> Vec<u16> {

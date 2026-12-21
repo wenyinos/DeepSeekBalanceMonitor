@@ -10,7 +10,7 @@ use egui::{Color32, CornerRadius, FontId, RichText};
 use crate::fonts::DIGITS_FAMILY;
 use crate::i18n::{status_text, tr};
 use crate::theme::Palette;
-use crate::views::{progress_line, status_color, status_dot, usage_color};
+use crate::views::{status_color, status_dot, usage_color};
 
 use super::charts;
 
@@ -59,8 +59,16 @@ pub fn card(ui: &mut egui::Ui, look: &Look<'_>, contents: impl FnOnce(&mut egui:
     };
     let mut frame = egui::Frame::NONE
         .fill(tint)
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(egui::Margin::same(12));
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .stroke(egui::Stroke::new(
+            1.0,
+            if look.palette.dark {
+                Color32::from_rgba_unmultiplied(0xff, 0xff, 0xff, 20)
+            } else {
+                Color32::from_rgba_unmultiplied(0x00, 0x00, 0x00, 20)
+            },
+        ));
     if look.opacity >= 0.98 {
         // Nothing shows through an opaque panel, so the cards have to carry
         // their own surface instead of tinting the desktop.
@@ -70,7 +78,7 @@ pub fn card(ui: &mut egui::Ui, look: &Look<'_>, contents: impl FnOnce(&mut egui:
         ui.set_width(ui.available_width());
         contents(ui);
     });
-    ui.add_space(8.0);
+    ui.add_space(6.0);
 }
 
 /// One balance provider's card: what is left, how fast it is going, and the
@@ -90,15 +98,25 @@ pub fn balance_card(
     let mut action = None;
 
     card(ui, look, |ui| {
+        // Row 1: the account and its health, with the shared range switch on
+        // the first card. The status rides beside the title instead of taking
+        // a row of its own.
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(title(platform))
-                    .size(13.0)
+                    .size(12.5)
                     .strong()
                     .color(look.palette.text_primary),
             );
-            // The range is one setting for every curve on the panel at once, so
-            // its button lives on the first card rather than on each of them.
+            if let Some(status) = &platform.service_status {
+                ui.add_space(4.0);
+                status_dot(ui, status_color(look.palette, status));
+                ui.label(
+                    RichText::new(status_text(look.lang, status))
+                        .size(10.0)
+                        .color(look.palette.text_secondary),
+                );
+            }
             if with_range {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if pill(ui, look, &format!("{range}d")).clicked() {
@@ -108,108 +126,84 @@ pub fn balance_card(
             }
         });
 
-        // The balance itself, above the rate that is derived from it: it is the
-        // figure the panel is opened for.
-        if let Some(balance) = platform.balances.first() {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(tr(look.lang, "balance_word"))
-                        .size(10.5)
-                        .color(look.palette.text_secondary),
-                );
+        // Row 2: the balance on the left; today's spend and the burn rate as
+        // two compact lines on the right. A narrow panel drops the labels
+        // rather than letting them collide.
+        ui.horizontal(|ui| {
+            if let Some(balance) = platform.balances.first() {
                 ui.label(
                     RichText::new(format_amount(balance.total_balance))
                         .font(FontId::new(
-                            20.0,
+                            19.0,
                             egui::FontFamily::Name(DIGITS_FAMILY.into()),
                         ))
                         .color(look.palette.text_primary),
                 );
                 ui.label(
                     RichText::new(&balance.currency)
-                        .size(10.5)
-                        .color(look.palette.text_secondary),
-                );
-            });
-            ui.add_space(1.0);
-        }
-
-        // What the day has cost so far, under the balance it is eating into.
-        if let Some(spend) = spend {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(tr(look.lang, "widget_today_spend"))
-                        .size(10.5)
-                        .color(look.palette.text_secondary),
-                );
-                ui.label(
-                    RichText::new(format_amount(spend.amount))
-                        .font(FontId::new(
-                            13.0,
-                            egui::FontFamily::Name(DIGITS_FAMILY.into()),
-                        ))
-                        .color(look.palette.text_primary),
-                );
-                ui.label(
-                    RichText::new(&spend.currency)
-                        .size(10.5)
-                        .color(look.palette.text_secondary),
-                );
-            });
-            ui.add_space(1.0);
-        }
-
-        let rate = platform.rate.as_ref();
-        let currency = rate
-            .map(|rate| rate.currency.as_str())
-            .or_else(|| {
-                platform
-                    .balances
-                    .first()
-                    .map(|balance| balance.currency.as_str())
-            })
-            .unwrap_or("");
-
-        ui.horizontal(|ui| match rate {
-            Some(rate) => {
-                ui.label(
-                    RichText::new(format_amount(rate.hourly_rate))
-                        .font(FontId::new(
-                            16.0,
-                            egui::FontFamily::Name(DIGITS_FAMILY.into()),
-                        ))
-                        .color(look.palette.text_primary),
-                );
-                ui.label(
-                    RichText::new(format!("/h {currency}"))
                         .size(10.0)
                         .color(look.palette.text_secondary),
                 );
+            } else {
                 ui.label(
-                    RichText::new(format!(
-                        "   {} {}",
-                        tr(look.lang, "estimated_remaining"),
-                        format_busy_hours(rate.busy_hours_left)
-                    ))
-                    .size(10.0)
-                    .color(look.palette.text_secondary),
-                );
-            }
-            None => {
-                ui.label(
-                    RichText::new(tr(look.lang, "not_enough_data"))
-                        .size(12.0)
+                    RichText::new("--.--")
+                        .font(FontId::new(
+                            19.0,
+                            egui::FontFamily::Name(DIGITS_FAMILY.into()),
+                        ))
                         .color(look.palette.text_secondary),
                 );
             }
-        });
 
-        // The platform's own status page rides under the figures it belongs
-        // to; providers without one show nothing here.
-        if let Some(status) = &platform.service_status {
-            ui.add_space(2.0);
-            status_line(ui, look, status);
-        }
+            let compact = ui.available_width() < 180.0;
+            let rate = platform.rate.as_ref();
+            let currency = rate
+                .map(|rate| rate.currency.as_str())
+                .or_else(|| {
+                    platform
+                        .balances
+                        .first()
+                        .map(|balance| balance.currency.as_str())
+                })
+                .unwrap_or("");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.vertical(|ui| {
+                    if let Some(spend) = spend {
+                        ui.label(
+                            RichText::new(if compact {
+                                format!("{} {}", format_amount(spend.amount), spend.currency)
+                            } else {
+                                format!(
+                                    "{} {} {}",
+                                    tr(look.lang, "widget_today_spend"),
+                                    format_amount(spend.amount),
+                                    spend.currency
+                                )
+                            })
+                            .size(9.5)
+                            .color(look.palette.text_secondary),
+                        );
+                    }
+                    match rate {
+                        Some(rate) => ui.label(
+                            RichText::new(format!(
+                                "{} /h {currency} · {} {}",
+                                format_amount(rate.hourly_rate),
+                                tr(look.lang, "estimated_remaining"),
+                                format_busy_hours(rate.busy_hours_left)
+                            ))
+                            .size(9.5)
+                            .color(look.palette.text_secondary),
+                        ),
+                        None => ui.label(
+                            RichText::new(tr(look.lang, "not_enough_data"))
+                                .size(9.5)
+                                .color(look.palette.text_secondary),
+                        ),
+                    };
+                });
+            });
+        });
 
         // `widget_show_trend` is what this setting is for: a panel that wants
         // only the figures can drop the curve without giving up the card.
@@ -221,20 +215,28 @@ pub fn balance_card(
     action
 }
 
-/// One subscription's card: a row per quota window.
+/// One subscription's card: one compact row per quota window.
 pub fn subscription(ui: &mut egui::Ui, look: &Look<'_>, platform: &Platform) {
     card(ui, look, |ui| {
-        ui.label(
-            RichText::new(title(platform))
-                .size(13.0)
-                .strong()
-                .color(look.palette.text_primary),
-        );
-        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(title(platform))
+                    .size(12.5)
+                    .strong()
+                    .color(look.palette.text_primary),
+            );
+            if let Some(status) = &platform.service_status {
+                ui.add_space(4.0);
+                status_dot(ui, status_color(look.palette, status));
+                ui.label(
+                    RichText::new(status_text(look.lang, status))
+                        .size(10.0)
+                        .color(look.palette.text_secondary),
+                );
+            }
+        });
 
         if platform.windows.is_empty() && platform.daily.is_empty() {
-            // A plan that is configured but reported nothing: say so rather than
-            // showing an empty card with a title.
             ui.label(
                 RichText::new(tr(look.lang, "package_refresh_failed"))
                     .size(10.0)
@@ -243,47 +245,66 @@ pub fn subscription(ui: &mut egui::Ui, look: &Look<'_>, platform: &Platform) {
             return;
         }
 
-        // Two lines per window, not three: the reset is a footnote to the
-        // percentage, so it sits beside it on the same row rather than taking
-        // one of its own. Several windows then fit where one used to.
         for window in &platform.windows {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(tr(look.lang, &window.name_key))
-                        .size(10.5)
-                        .color(look.palette.text_secondary),
+            let row = ui.horizontal(|ui| {
+                ui.add_sized(
+                    [44.0, 18.0],
+                    egui::Label::new(
+                        RichText::new(tr(look.lang, &window.name_key))
+                            .size(10.0)
+                            .color(look.palette.text_secondary),
+                    ),
                 );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
+                let percent_width = 36.0;
+                let reset_width = if window.reset_in_sec > 0 { 46.0 } else { 0.0 };
+                let bar_width =
+                    (ui.available_width() - percent_width - reset_width - 8.0).max(20.0);
+                inline_progress(
+                    ui,
+                    look.palette,
+                    bar_width,
+                    (window.usage_percent / 100.0) as f32,
+                    usage_color(look.palette, window.usage_percent as f32),
+                );
+                ui.add_sized(
+                    [percent_width, 18.0],
+                    egui::Label::new(
                         RichText::new(dsmon_core::history::format_percent(window.usage_percent))
                             .font(FontId::new(
-                                13.0,
+                                12.0,
                                 egui::FontFamily::Name(DIGITS_FAMILY.into()),
                             ))
                             .color(look.palette.text_primary),
+                    ),
+                );
+                if window.reset_in_sec > 0 {
+                    ui.add_sized(
+                        [reset_width, 18.0],
+                        egui::Label::new(
+                            RichText::new(format_reset_seconds(window.reset_in_sec))
+                                .size(9.5)
+                                .color(look.palette.text_secondary),
+                        ),
                     );
-                    ui.label(
-                        RichText::new(format!(
-                            "{} {}",
-                            tr(look.lang, "widget_reset_label"),
-                            format_reset_seconds(window.reset_in_sec)
-                        ))
-                        .size(9.5)
-                        .color(look.palette.text_secondary),
-                    );
-                });
+                }
             });
-            progress_line(
-                ui,
-                look.palette,
-                (window.usage_percent / 100.0) as f32,
-                usage_color(look.palette, window.usage_percent as f32),
-            );
-            ui.add_space(7.0);
+            row.response.on_hover_text(format!(
+                "{} · {}{}",
+                tr(look.lang, &window.name_key),
+                dsmon_core::history::format_percent(window.usage_percent),
+                if window.reset_in_sec > 0 {
+                    format!(
+                        " · {} {}",
+                        tr(look.lang, "widget_reset_label"),
+                        format_reset_seconds(window.reset_in_sec)
+                    )
+                } else {
+                    String::new()
+                }
+            ));
+            ui.add_space(4.0);
         }
 
-        // Windows the provider does not report at all. The dashed line is not
-        // decoration: it keeps "not offered" from looking like "zero used".
         if platform.kind == "package" && platform.windows.is_empty() {
             ui.label(
                 RichText::new(tr(look.lang, "widget_provider_note"))
@@ -291,13 +312,25 @@ pub fn subscription(ui: &mut egui::Ui, look: &Look<'_>, platform: &Platform) {
                     .color(look.palette.text_secondary),
             );
         }
-
-        // The plan's own status page, where it has one (MiniMax).
-        if let Some(status) = &platform.service_status {
-            ui.add_space(2.0);
-            status_line(ui, look, status);
-        }
     });
+}
+
+/// A thin inline progress bar for the one-line window rows.
+fn inline_progress(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    width: f32,
+    fraction: f32,
+    colour: Color32,
+) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 8.0), egui::Sense::hover());
+    let radius = CornerRadius::same(4);
+    ui.painter().rect_filled(rect, radius, palette.bg_input);
+    let filled = egui::Rect::from_min_size(
+        rect.min,
+        egui::vec2(rect.width() * fraction.clamp(0.0, 1.0), rect.height()),
+    );
+    ui.painter().rect_filled(filled, radius, colour);
 }
 
 /// The activity card: one grid, for every subscription or for one of them.
@@ -323,44 +356,83 @@ pub fn activity_card(
     let chosen = chosen.filter(|key| plans.iter().any(|plan| plan.account_id == *key));
 
     card(ui, look, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-            ui.label(
-                RichText::new(tr(look.lang, "widget_activity"))
-                    .size(10.5)
-                    .strong()
-                    .color(look.palette.text_primary),
-            );
-            ui.add_space(4.0);
-
-            if tab(ui, look, tr(look.lang, "widget_tab_all"), chosen.is_none()).clicked() {
-                action = Some(Action::ShowActivity(None));
-            }
-            for plan in &plans {
-                let selected = chosen == Some(plan.account_id.as_str());
-                let label = title(plan);
-                // The account's name, not the platform's: two keys of one
-                // platform have to be told apart here.
-                let response = tab(ui, look, label, selected);
-                if response.clicked() {
-                    action = Some(Action::ShowActivity(Some(plan.account_id.clone())));
-                }
-                // The full name is one hover away, since the tab cannot hold it
-                // and several plans have to share one line.
-                response.on_hover_text(label);
-            }
-        });
-        ui.add_space(6.0);
-
-        let days = match chosen {
+        let compact = ui.available_width() < 340.0;
+        let chart_width = if compact { 78.0 } else { 88.0 };
+        let left_width = (ui.available_width() - chart_width - 10.0).max(90.0);
+        let merged = chosen.is_none().then(|| merged_days(platforms));
+        let days: &[Day] = match chosen {
             Some(key) => plans
                 .iter()
                 .find(|plan| plan.account_id == key)
-                .map(|plan| plan.daily.clone())
-                .unwrap_or_default(),
-            None => merged_days(platforms),
+                .map(|plan| plan.daily.as_slice())
+                .unwrap_or(&[]),
+            None => merged.as_deref().unwrap_or(&[]),
         };
-        charts::activity_grid(ui, look.palette, &days);
+        let active = days.iter().filter(|day| day.used > 0.0).count();
+        let peak = days
+            .iter()
+            .max_by(|left, right| {
+                left.used
+                    .partial_cmp(&right.used)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .filter(|day| day.used > 0.0)
+            .map(|day| day.date.get(5..10).unwrap_or(&day.date))
+            .unwrap_or("-");
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(left_width, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(tr(look.lang, "widget_activity"))
+                                .size(10.5)
+                                .strong()
+                                .color(look.palette.text_primary),
+                        );
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(tr(look.lang, "widget_activity_span"))
+                                .size(9.5)
+                                .color(look.palette.text_secondary),
+                        );
+                    });
+                    ui.add_space(2.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                        if tab(ui, look, tr(look.lang, "widget_tab_all"), chosen.is_none())
+                            .clicked()
+                        {
+                            action = Some(Action::ShowActivity(None));
+                        }
+                        for plan in &plans {
+                            let selected = chosen == Some(plan.account_id.as_str());
+                            let label = title(plan);
+                            let response = tab(ui, look, label, selected);
+                            if response.clicked() {
+                                action = Some(Action::ShowActivity(Some(plan.account_id.clone())));
+                            }
+                            response.on_hover_text(label);
+                        }
+                    });
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "{} {}/35d · {} {}",
+                            tr(look.lang, "widget_activity_active"),
+                            active,
+                            tr(look.lang, "widget_activity_peak"),
+                            peak
+                        ))
+                        .size(9.5)
+                        .color(look.palette.text_secondary),
+                    );
+                },
+            );
+            ui.add_space(8.0);
+            charts::activity_grid(ui, look.palette, days, compact);
+        });
     });
 
     action
@@ -631,6 +703,7 @@ fn format_busy_hours(hours: f64) -> String {
 /// The platform's own status page, as one line: a dot in the health colour and
 /// the indicator word — what the status page draws in its third card, in the
 /// compact form the panel has room for.
+#[allow(dead_code)]
 fn status_line(ui: &mut egui::Ui, look: &Look<'_>, status: &str) {
     ui.horizontal(|ui| {
         status_dot(ui, status_color(look.palette, status));

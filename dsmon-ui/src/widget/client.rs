@@ -7,7 +7,7 @@
 //! frame.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -42,34 +42,53 @@ pub struct LinkState {
 pub struct Link {
     state: Arc<Mutex<LinkState>>,
     range: Arc<Mutex<u64>>,
-    /// Set when the next attempt should be `/check`, which asks the application
-    /// for a poll instead of handing back what it already has.
+    /// Set when the path should be fetched again for a new range. The request
+    /// stays `/widget-status?days=`, so changing the range never asks for a
+    /// provider poll.
     urgent: Arc<AtomicBool>,
+    /// Set when the next attempt should be `/check?days=`, which asks the
+    /// application for a poll instead of handing back what it already has.
+    check_now: Arc<AtomicBool>,
+    /// Wakes the fetching thread out of its wait as soon as one of the flags
+    /// above is set or the link is stopped.
+    wake: Arc<(Mutex<()>, Condvar)>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Link {
-    /// Starts asking, beginning with `range` days of history.
-    pub fn start(range: u64) -> Self {
+    /// Starts asking, beginning with `range` days of history. The context is
+    /// woken whenever an answer arrives, so the panel does not need a short
+    /// heartbeat just to notice new readings.
+    pub fn start(range: u64, ctx: egui::Context) -> Self {
         let state = Arc::new(Mutex::new(LinkState::default()));
         let days = Arc::new(Mutex::new(range));
         let urgent = Arc::new(AtomicBool::new(false));
+        let check_now = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new((Mutex::new(()), Condvar::new()));
         let stop = Arc::new(AtomicBool::new(false));
 
         let thread_state = Arc::clone(&state);
         let thread_range = Arc::clone(&days);
         let thread_urgent = Arc::clone(&urgent);
+        let thread_check_now = Arc::clone(&check_now);
+        let thread_wake = Arc::clone(&wake);
         let thread_stop = Arc::clone(&stop);
+        let thread_ctx = ctx.clone();
 
         let thread = thread::Builder::new()
             .name("dsmon-widget-link".to_owned())
             .spawn(move || {
                 while !thread_stop.load(Ordering::Relaxed) {
-                    let path = if thread_urgent.swap(false, Ordering::Relaxed) {
-                        "/check".to_owned()
+                    let check = thread_check_now.swap(false, Ordering::SeqCst);
+                    // A range change wakes this loop only to fetch the new
+                    // range; it is consumed here so a following wait does not
+                    // loop on a stale request.
+                    thread_urgent.store(false, Ordering::SeqCst);
+                    let days = thread_range.lock().map(|days| *days).unwrap_or(7);
+                    let path = if check {
+                        format!("/check?days={days}")
                     } else {
-                        let days = thread_range.lock().map(|days| *days).unwrap_or(7);
                         format!("/widget-status?days={days}")
                     };
 
@@ -83,14 +102,28 @@ impl Link {
                             state.payload = Some(payload);
                         }
                     }
+                    thread_ctx.request_repaint();
 
                     let wait = if connected { POLL } else { RETRY };
-                    let until = Instant::now() + wait;
-                    while Instant::now() < until && !thread_stop.load(Ordering::Relaxed) {
-                        // Stepped, so a stop or a button press is noticed
-                        // without waiting out the whole interval.
-                        thread::sleep(Duration::from_millis(100));
-                        if thread_urgent.load(Ordering::Relaxed) {
+                    let deadline = Instant::now() + wait;
+                    let mut guard = thread_wake
+                        .0
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    while !thread_stop.load(Ordering::Relaxed)
+                        && !thread_urgent.load(Ordering::SeqCst)
+                        && !thread_check_now.load(Ordering::SeqCst)
+                    {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        let (next, timeout) = thread_wake
+                            .1
+                            .wait_timeout(guard, remaining)
+                            .unwrap_or_else(|error| error.into_inner());
+                        guard = next;
+                        if timeout.timed_out() {
                             break;
                         }
                     }
@@ -102,6 +135,8 @@ impl Link {
             state,
             range: days,
             urgent,
+            check_now,
+            wake,
             stop,
             thread,
         }
@@ -122,21 +157,40 @@ impl Link {
     }
 
     pub fn set_range(&self, days: u64) {
+        let _wake = self
+            .wake
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         if let Ok(mut range) = self.range.lock() {
             *range = days;
         }
-        self.urgent.store(true, Ordering::Relaxed);
+        self.urgent.store(true, Ordering::SeqCst);
+        self.wake.1.notify_all();
     }
 
     /// Asks the application for a poll, then for the reading it produces.
     pub fn check_now(&self) {
-        self.urgent.store(true, Ordering::Relaxed);
+        let _wake = self
+            .wake
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        self.check_now.store(true, Ordering::SeqCst);
+        self.wake.1.notify_all();
     }
 }
 
 impl Drop for Link {
     fn drop(&mut self) {
+        let _wake = self
+            .wake
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         self.stop.store(true, Ordering::Relaxed);
+        self.wake.1.notify_all();
+        drop(_wake);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }

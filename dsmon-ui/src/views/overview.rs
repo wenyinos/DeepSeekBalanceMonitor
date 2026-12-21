@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use dsmon_core::catalog::{self, Mode};
 use dsmon_core::config::{AccountConfig, AppConfig};
-use dsmon_core::history::format_amount;
+use dsmon_core::history::{format_amount, format_percent};
 use dsmon_core::model::preferred_balance;
 use dsmon_core::monitor::{Snapshot, Subscription};
 use egui::{FontId, RichText, Sense};
@@ -18,6 +18,8 @@ use crate::fonts::DIGITS_FAMILY;
 pub enum Action {
     /// Open the account's platform page, with this account selected.
     Open { platform: String, account: String },
+    /// Open the subscriptions page for a package account.
+    OpenSubscriptions,
 }
 
 /// Draws the page.
@@ -30,7 +32,7 @@ pub fn show(
 ) -> Option<Action> {
     let mut action = None;
     let accounts: Vec<&AccountConfig> = dsmon_core::accounts::all(config)
-        .filter(|account| configured.contains(&account.platform))
+        .filter(|account| configured.contains(&account.id))
         .collect();
 
     if accounts.is_empty() {
@@ -215,9 +217,12 @@ fn account_card(
         Sense::click(),
     );
     if response.clicked() {
-        return Some(Action::Open {
-            platform: account.platform.clone(),
-            account: account.id.clone(),
+        return Some(match meta.mode {
+            Mode::Package => Action::OpenSubscriptions,
+            Mode::Payg => Action::Open {
+                platform: account.platform.clone(),
+                account: account.id.clone(),
+            },
         });
     }
     if response.hovered() {
@@ -285,7 +290,7 @@ fn package_body(ui: &mut egui::Ui, view: &View<'_>, snapshot: &Snapshot, account
 
     ui.horizontal(|ui| {
         ui.label(
-            RichText::new(format!("{:.0}%", entry.percent_remaining))
+            RichText::new(format_percent(entry.usage_percent))
                 .font(FontId::new(
                     22.0,
                     egui::FontFamily::Name(DIGITS_FAMILY.into()),
@@ -301,8 +306,8 @@ fn package_body(ui: &mut egui::Ui, view: &View<'_>, snapshot: &Snapshot, account
     super::progress_line(
         ui,
         palette,
-        entry.percent_remaining as f32 / 100.0,
-        usage_color(palette, entry.percent_remaining as f32),
+        entry.usage_percent as f32 / 100.0,
+        usage_color(palette, entry.usage_percent as f32),
     );
 }
 

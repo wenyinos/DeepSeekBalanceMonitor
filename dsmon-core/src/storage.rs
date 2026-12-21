@@ -3,7 +3,7 @@
 //! The schema matches what the previous builds created, so an existing
 //! installation keeps its records and API keys after upgrading.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use chrono::{Duration as ChronoDuration, Local};
@@ -13,6 +13,22 @@ use crate::crypto;
 use crate::model::{Balances, HistoryRecord, SubscriptionPoint};
 use crate::paths;
 use crate::time;
+
+/// A retention cutoff that cannot overflow the calendar: values above a
+/// century are clamped rather than handed to `chrono` as a wrapped number.
+pub fn days_ago_cutoff(days: u64) -> String {
+    time::format_local(Local::now() - ChronoDuration::days(days.min(36_500) as i64))
+}
+
+/// Parses a user-entered day count without panicking, clamped to the same
+/// century. Empty and non-numeric input is `None`.
+pub fn try_days(text: &str) -> Option<u64> {
+    text.trim().parse::<u64>().ok().map(|days| days.min(36_500))
+}
+
+/// Schema generation written into SQLite's `user_version` once the full
+/// migration below has run. Bump it when a future migration is added.
+const SCHEMA_VERSION: i64 = 1;
 
 /// The six parameters, in order: account id, currency, cutoff, total, topped,
 /// granted.
@@ -71,6 +87,18 @@ pub fn open_db() -> Result<Connection, String> {
         .map_err(|error| error.to_string())?;
     conn.pragma_update(None, "journal_mode", "WAL")
         .map_err(|error| error.to_string())?;
+
+    // Once a database has been through the migration, a new connection has
+    // nothing left to do: the schema, indexes and one-time repairs are part of
+    // the file. `user_version` is the marker, so opening a connection no longer
+    // runs every DDL statement and the whole-table repair on each call.
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|error| error.to_string())?;
+    if version >= SCHEMA_VERSION {
+        mark_initialized().map_err(|error| error.to_string())?;
+        return Ok(conn);
+    }
 
     conn.execute(
         "CREATE TABLE IF NOT EXISTS balance_history (
@@ -185,8 +213,20 @@ pub fn open_db() -> Result<Connection, String> {
     )
     .map_err(|error| error.to_string())?;
     conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_balance_history_account_currency_timestamp
+            ON balance_history (account_id, currency, timestamp)",
+        [],
+    )
+    .map_err(|error| error.to_string())?;
+    conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_subscription_history_provider_timestamp
             ON subscription_history (provider, timestamp)",
+        [],
+    )
+    .map_err(|error| error.to_string())?;
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_subscription_history_timestamp
+            ON subscription_history (timestamp)",
         [],
     )
     .map_err(|error| error.to_string())?;
@@ -223,6 +263,8 @@ pub fn open_db() -> Result<Connection, String> {
     )
     .map_err(|error| error.to_string())?;
 
+    conn.pragma_update(None, "user_version", SCHEMA_VERSION)
+        .map_err(|error| error.to_string())?;
     mark_initialized().map_err(|error| error.to_string())?;
     Ok(conn)
 }
@@ -274,8 +316,7 @@ fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool, S
 fn backup_before_accounts(conn: &Connection) {
     let path = paths::state_dir().join("dsmon.db.before-accounts");
     let _ = std::fs::remove_file(&path);
-    let escaped = path.display().to_string().replace('\'', "''");
-    if let Err(error) = conn.execute_batch(&format!("VACUUM INTO '{escaped}'")) {
+    if let Err(error) = conn.execute("VACUUM INTO ?1", params![path.to_string_lossy()]) {
         let _ = log_line(&format!(
             "The pre-account backup could not be written: {error}"
         ));
@@ -362,7 +403,7 @@ pub fn recent_balance_history(
     limit: usize,
 ) -> Result<Vec<HistoryRecord>, String> {
     let conn = open_db()?;
-    let cutoff = time::format_local(Local::now() - ChronoDuration::days(days as i64));
+    let cutoff = days_ago_cutoff(days);
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
     let mut stmt = conn
         .prepare(
@@ -386,7 +427,7 @@ pub fn history_records(
     limit: usize,
 ) -> Result<Vec<HistoryRecord>, String> {
     let conn = open_db()?;
-    let cutoff = time::format_local(Local::now() - ChronoDuration::days(days as i64));
+    let cutoff = days_ago_cutoff(days);
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
 
     let mut stmt = match currency {
@@ -436,7 +477,7 @@ pub fn history_records_since(
 /// Currencies that appear in the last `days` of history.
 pub fn history_currencies(account_id: &str, days: u64) -> Result<Vec<String>, String> {
     let conn = open_db()?;
-    let cutoff = time::format_local(Local::now() - ChronoDuration::days(days as i64));
+    let cutoff = days_ago_cutoff(days);
     let mut stmt = conn
         .prepare(
             "SELECT DISTINCT currency FROM balance_history WHERE account_id = ?1 AND timestamp >= ?2 ORDER BY currency",
@@ -505,7 +546,7 @@ const CLEAR_SUBSCRIPTION_SQL: &str = "DELETE FROM subscription_history WHERE tim
 pub fn clear_older_than(days: u64) -> Result<Cleared, String> {
     let before = database_size();
     let conn = open_db()?;
-    let cutoff = time::format_local(Local::now() - ChronoDuration::days(days as i64));
+    let cutoff = days_ago_cutoff(days);
 
     let balance_rows = conn
         .execute(CLEAR_BALANCE_SQL, params![cutoff])
@@ -588,11 +629,14 @@ pub fn save_subscription_usage_at(
     cap: f64,
     timestamp: &str,
 ) -> Result<(), String> {
-    let conn = open_db()?;
+    let mut conn = open_db()?;
+    let moment = time::parse_local(timestamp)
+        .ok_or_else(|| format!("invalid subscription timestamp: {timestamp}"))?;
     let cutoff =
-        time::format_local(Local::now() - ChronoDuration::seconds(SUBSCRIPTION_DEDUP_SECONDS));
+        time::format_local(moment - ChronoDuration::seconds(SUBSCRIPTION_DEDUP_SECONDS as i64));
+    let tx = conn.transaction().map_err(|error| error.to_string())?;
 
-    let duplicate: i64 = conn
+    let duplicate: i64 = tx
         .query_row(
             "SELECT EXISTS(
                 SELECT 1 FROM subscription_history
@@ -600,11 +644,12 @@ pub fn save_subscription_usage_at(
                   AND provider = ?2
                   AND window = ?3
                   AND timestamp >= ?4
+                  AND timestamp <= ?7
                   AND ABS(used - ?5) < 0.000001
                   AND ABS(cap - ?6) < 0.000001
                 LIMIT 1
             )",
-            params![account_id, provider, window, &cutoff, used, cap],
+            params![account_id, provider, window, &cutoff, used, cap, timestamp],
             |row| row.get(0),
         )
         .map_err(|error| error.to_string())?;
@@ -612,13 +657,13 @@ pub fn save_subscription_usage_at(
         return Ok(());
     }
 
-    conn.execute(
+    tx.execute(
         "INSERT INTO subscription_history (account_id, timestamp, provider, used, cap, window)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![account_id, &timestamp, provider, used, cap, window],
     )
     .map_err(|error| error.to_string())?;
-    Ok(())
+    tx.commit().map_err(|error| error.to_string())
 }
 
 /// Readings for one provider within `days`, oldest first.
@@ -629,7 +674,7 @@ pub fn subscription_usage_history(
     days: u64,
 ) -> Result<Vec<SubscriptionPoint>, String> {
     let conn = open_db()?;
-    let cutoff = time::format_local(Local::now() - ChronoDuration::days(days as i64));
+    let cutoff = days_ago_cutoff(days);
     let mut stmt = conn
         .prepare(
             "SELECT timestamp, used, cap FROM subscription_history
@@ -735,7 +780,7 @@ pub fn import_from_legacy() -> Result<ImportSummary, String> {
         return Err(format!("no earlier database at {}", legacy_path.display()));
     }
 
-    let target = open_db()?;
+    let mut target = open_db()?;
 
     // The earlier database runs in WAL mode, and a read-only open of one needs
     // its log files beside it — which are gone as soon as that version closes,
@@ -759,6 +804,15 @@ pub fn import_from_legacy() -> Result<ImportSummary, String> {
         ));
     }
 
+    // Everything the import writes lands in one transaction: an interrupted
+    // import leaves the target exactly as it was, not half of a key set.
+    let tx = target.transaction().map_err(|error| error.to_string())?;
+
+    // The preceding build's key file could still decrypt what this build's
+    // key cannot. It is tried only as a read-only fallback, and whatever it
+    // opens is re-encrypted with the current key before being stored.
+    let legacy_key = paths::earlier_state_dir().join(".secure_settings.key");
+
     // Secrets first: they are what the user would have to re-enter by hand.
     if secrets_present {
         let mut stmt = source
@@ -774,25 +828,33 @@ pub fn import_from_legacy() -> Result<ImportSummary, String> {
             })
             .map_err(|error| error.to_string())?;
 
+        let mut insert = tx
+            .prepare("INSERT OR IGNORE INTO secure_settings (key, value, updated_at) VALUES (?1, ?2, ?3)")
+            .map_err(|error| error.to_string())?;
         for row in rows {
             let (key, value, updated_at) = row.map_err(|error| error.to_string())?;
 
-            // A key this build cannot read is worse than no key: it would look
-            // configured and fail every poll. Counted instead, so the interface
-            // can say that it has to be entered again.
-            if crate::crypto::decrypt(&value).is_err() {
-                summary.unreadable_secrets += 1;
-                continue;
-            }
+            let value = match crate::crypto::decrypt(&value) {
+                Ok(_) => value,
+                Err(_) => match crate::crypto::decrypt_with_key_file(&value, &legacy_key) {
+                    Ok(plaintext) => {
+                        crate::crypto::encrypt(&plaintext).map_err(|error| error.to_string())?
+                    }
+                    // A key this build cannot read either is worse than no
+                    // key: it would look configured and fail every poll.
+                    Err(_) => {
+                        summary.unreadable_secrets += 1;
+                        continue;
+                    }
+                },
+            };
 
-            let inserted = target
-                .execute(
-                    "INSERT OR IGNORE INTO secure_settings (key, value, updated_at) VALUES (?1, ?2, ?3)",
-                    params![platform_name(&key), value, updated_at],
-                )
+            let inserted = insert
+                .execute(params![platform_name(&key), value, updated_at])
                 .map_err(|error| error.to_string())?;
             summary.secrets += inserted;
         }
+        drop(insert);
     }
 
     // Then the balance history.
@@ -815,30 +877,44 @@ pub fn import_from_legacy() -> Result<ImportSummary, String> {
             })
             .map_err(|error| error.to_string())?;
 
+        let mut insert = tx
+            .prepare(
+                "INSERT INTO balance_history
+                    (account_id, platform, timestamp, currency, total, topped, granted, service_status)
+                 SELECT ?1, ?1, ?2, ?3, ?4, ?5, ?6, ?7
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM balance_history
+                     WHERE account_id = ?1 AND timestamp = ?2 AND currency = ?3
+                 )",
+            )
+            .map_err(|error| error.to_string())?;
         for row in rows {
             let (timestamp, currency, total, topped, granted, status) =
                 row.map_err(|error| error.to_string())?;
-            let inserted = target
-                .execute(
-                    "INSERT INTO balance_history (timestamp, currency, total, topped, granted, service_status)
-                     SELECT ?1, ?2, ?3, ?4, ?5, ?6
-                     WHERE NOT EXISTS (
-                         SELECT 1 FROM balance_history WHERE timestamp = ?1 AND currency = ?2
-                     )",
-                    params![timestamp, currency, total, topped, granted, status],
-                )
+            let inserted = insert
+                .execute(params![
+                    KEY_DEEPSEEK,
+                    timestamp,
+                    currency,
+                    total,
+                    topped,
+                    granted,
+                    status
+                ])
                 .map_err(|error| error.to_string())?;
             summary.history_records += inserted;
         }
+        drop(insert);
         // Imported rows land before they know an account; the platform they
         // were written under is the first account's id.
-        target
-            .execute(
-                "UPDATE balance_history SET account_id = platform WHERE account_id = ''",
-                [],
-            )
-            .map_err(|error| error.to_string())?;
+        tx.execute(
+            "UPDATE balance_history SET account_id = platform WHERE account_id = ''",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
     }
+
+    tx.commit().map_err(|error| error.to_string())?;
 
     let _ = log_line(&format!(
         "imported from {}: {} keys, {} unreadable, {} history rows",
@@ -870,7 +946,10 @@ struct LegacyCopy {
 impl LegacyCopy {
     /// Copies the database, and whichever of its log files are beside it.
     fn take(path: &std::path::Path) -> Result<Self, String> {
-        let directory = std::env::temp_dir().join(format!("dsmon-import-{}", std::process::id()));
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let directory =
+            std::env::temp_dir().join(format!("dsmon-import-{}-{sequence}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
 
@@ -927,6 +1006,52 @@ pub fn read_secret(key: &str) -> Result<Option<String>, String> {
     Ok((!value.trim().is_empty()).then_some(value))
 }
 
+/// The keys that have a stored secret, without decrypting any of them.
+///
+/// One query for the whole interface, instead of one `read_secret` per
+/// account: the widget asks every two seconds and the settings page asks per
+/// frame, and each of those used to be a separate AES decryption.
+pub fn configured_secret_keys() -> Result<std::collections::BTreeSet<String>, String> {
+    let conn = open_db()?;
+    let mut stmt = conn
+        .prepare("SELECT key FROM secure_settings")
+        .map_err(|error| error.to_string())?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|error| error.to_string())?;
+    let mut keys = std::collections::BTreeSet::new();
+    for row in rows {
+        keys.insert(row.map_err(|error| error.to_string())?);
+    }
+    Ok(keys)
+}
+
+/// Reads and decrypts every stored secret once.
+///
+/// The settings page and the widget both need to know which accounts are
+/// configured; doing it in one pass avoids `N` separate database opens and
+/// decryptions for `N` accounts.
+pub fn read_all_secrets() -> Result<std::collections::BTreeMap<String, String>, String> {
+    let conn = open_db()?;
+    let mut stmt = conn
+        .prepare("SELECT key, value FROM secure_settings")
+        .map_err(|error| error.to_string())?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })
+        .map_err(|error| error.to_string())?;
+    let mut secrets = std::collections::BTreeMap::new();
+    for row in rows {
+        let (key, encrypted) = row.map_err(|error| error.to_string())?;
+        let value = crypto::decrypt(&encrypted)?;
+        if !value.trim().is_empty() {
+            secrets.insert(key, value);
+        }
+    }
+    Ok(secrets)
+}
+
 /// Encrypts and stores a secret.
 pub fn store_secret(key: &str, value: &str) -> Result<(), String> {
     let encrypted = crypto::encrypt(value.trim())?;
@@ -975,13 +1100,28 @@ pub fn classify_key_input(value: &str) -> KeyInput<'_> {
 }
 
 /// Appends a line to `app.log`.
+///
+/// A log left alone grows without bound; past 2 MiB it is rotated to
+/// `app.log.1`, which keeps one previous generation around. A message is
+/// written on one line: newlines are flattened so a multi-line platform error
+/// cannot forge log entries.
 pub fn log_line(message: &str) -> std::io::Result<()> {
     use std::io::Write;
     paths::ensure_dir(&paths::state_dir())?;
+    let path = paths::log_file();
+    if std::fs::metadata(&path)
+        .map(|meta| meta.len() > 2 * 1024 * 1024)
+        .unwrap_or(false)
+    {
+        let mut old = path.clone().into_os_string();
+        old.push(".1");
+        let _ = std::fs::rename(&path, std::path::PathBuf::from(old));
+    }
+    let message = message.replace('\n', " ").replace('\r', " ");
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(paths::log_file())?;
+        .open(path)?;
     writeln!(file, "[{}] {}", time::now(), message)
 }
 
@@ -1027,33 +1167,80 @@ const RESTORE_MARKER: &str = ".restore-pending";
 /// Copies the live database, the key file and the configuration into a new
 /// folder, so a restore can put all three back together.
 pub fn backup_now(parent: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     let stamp = Local::now().format("%Y%m%d-%H%M%S");
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let directory = parent.join(format!("dsmon-backup-{stamp}"));
-    std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+    let temporary = parent.join(format!(
+        "dsmon-backup-{stamp}.tmp-{}-{sequence}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&temporary);
+    std::fs::create_dir_all(&temporary).map_err(|error| error.to_string())?;
 
-    let database = directory.join("dsmon.db");
-    let escaped = database.display().to_string().replace('\'', "\'\'");
-    let conn = open_db()?;
-    conn.execute_batch(&format!("VACUUM INTO '{escaped}'"))
-        .map_err(|error| error.to_string())?;
+    let result = (|| -> Result<(), String> {
+        let database = temporary.join("dsmon.db");
+        let conn = open_db()?;
+        conn.execute("VACUUM INTO ?1", params![database.to_string_lossy()])
+            .map_err(|error| error.to_string())?;
+        drop(conn);
 
-    let key = paths::secret_key_file();
-    if key.exists() {
-        let target = directory.join(".secure_settings.key");
-        std::fs::copy(&key, &target).map_err(|error| error.to_string())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600));
+        let key = paths::secret_key_file();
+        if key.exists() {
+            copy_private(&key, &temporary.join(".secure_settings.key"))?;
+        }
+
+        let config = paths::config_file();
+        if config.exists() {
+            std::fs::copy(&config, temporary.join("config.json"))
+                .map_err(|error| error.to_string())?;
+        }
+
+        if directory.exists() {
+            return Err(format!(
+                "the backup folder {} already exists",
+                directory.display()
+            ));
+        }
+        std::fs::rename(&temporary, &directory).map_err(|error| error.to_string())
+    })();
+
+    match result {
+        Ok(()) => Ok(directory),
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(&temporary);
+            Err(error)
         }
     }
+}
 
-    let config = paths::config_file();
-    if config.exists() {
-        std::fs::copy(&config, directory.join("config.json")).map_err(|error| error.to_string())?;
-    }
-
-    Ok(directory)
+/// Copies a file that has to stay private (the key file) with `0o600` from
+/// the moment it exists, rather than copying first and fixing permissions
+/// afterwards.
+fn copy_private(source: &std::path::Path, target: &std::path::Path) -> Result<(), String> {
+    use std::io::Write;
+    let mut source_file = std::fs::File::open(source).map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    let mut target_file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(target)
+            .map_err(|error| error.to_string())?
+    };
+    #[cfg(not(unix))]
+    let mut target_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target)
+        .map_err(|error| error.to_string())?;
+    std::io::copy(&mut source_file, &mut target_file).map_err(|error| error.to_string())?;
+    target_file.flush().map_err(|error| error.to_string())?;
+    target_file.sync_all().map_err(|error| error.to_string())
 }
 
 /// Validates a backup folder and asks the next start to put it in place.
@@ -1061,8 +1248,18 @@ pub fn request_restore(source: &std::path::Path) -> Result<(), String> {
     if !source.join("dsmon.db").is_file() {
         return Err("the folder has no dsmon.db".to_owned());
     }
-    if !source.join(".secure_settings.key").is_file() {
-        return Err("the folder has no .secure_settings.key".to_owned());
+    let key = source.join(".secure_settings.key");
+    let key_len = std::fs::metadata(&key)
+        .map_err(|error| format!("the key file cannot be read: {error}"))?
+        .len();
+    if key_len != 32 {
+        return Err("the key file is not a 32-byte key".to_owned());
+    }
+    let state = paths::state_dir();
+    let canonical_source = source.canonicalize().map_err(|error| error.to_string())?;
+    let canonical_state = state.canonicalize().unwrap_or(state);
+    if canonical_source == canonical_state {
+        return Err("a backup cannot be restored onto the live state directory".to_owned());
     }
     let marker = paths::state_dir().join(RESTORE_MARKER);
     paths::ensure_dir(&paths::state_dir()).map_err(|error| error.to_string())?;
@@ -1080,48 +1277,86 @@ pub fn apply_pending_restore() -> Result<Option<std::path::PathBuf>, String> {
     }
     let text = std::fs::read_to_string(&marker).map_err(|error| error.to_string())?;
     let source = std::path::PathBuf::from(text.trim());
-    if !source.join("dsmon.db").is_file() || !source.join(".secure_settings.key").is_file() {
+    if !source.is_dir() {
+        let _ = std::fs::remove_file(&marker);
+        let _ = log_line(&format!(
+            "The requested restore folder {} is gone; the request was dropped.",
+            source.display()
+        ));
+        return Ok(None);
+    }
+    let source_db = source.join("dsmon.db");
+    let source_key = source.join(".secure_settings.key");
+    if !source_db.is_file() || !source_key.is_file() {
         return Err(format!(
             "the restore folder {} is no longer complete",
             source.display()
         ));
     }
+    if std::fs::metadata(&source_key)
+        .map(|meta| meta.len() != 32)
+        .unwrap_or(true)
+    {
+        return Err("the backup's key file is not a 32-byte key".to_owned());
+    }
 
     let stamp = Local::now().format("%Y%m%d-%H%M%S");
     let database = paths::history_db_file();
+    let config = paths::config_file();
+    let key = paths::secret_key_file();
+    paths::ensure_dir(&paths::state_dir()).map_err(|error| error.to_string())?;
+    paths::ensure_dir(&paths::config_dir()).map_err(|error| error.to_string())?;
+
+    let mut moved: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
+    let mut rollback = |moved: &[(std::path::PathBuf, std::path::PathBuf)]| {
+        for (from, to) in moved.iter().rev() {
+            let _ = std::fs::rename(to, from);
+        }
+    };
+
     for suffix in ["", "-wal", "-shm"] {
-        let current = std::path::PathBuf::from(format!("{}{suffix}", database.display()));
+        let mut current = database.clone().into_os_string();
+        current.push(suffix);
+        let current = std::path::PathBuf::from(current);
         if current.exists() {
-            let keep =
-                std::path::PathBuf::from(format!("{}.before-restore-{stamp}", current.display()));
-            let _ = std::fs::rename(&current, keep);
+            let mut keep = current.clone().into_os_string();
+            keep.push(format!(".before-restore-{stamp}"));
+            let keep = std::path::PathBuf::from(keep);
+            std::fs::rename(&current, &keep).map_err(|error| error.to_string())?;
+            moved.push((current, keep));
         }
     }
-
-    let config = paths::config_file();
     if config.exists() {
-        let keep = std::path::PathBuf::from(format!("{}.before-restore-{stamp}", config.display()));
-        let _ = std::fs::rename(&config, keep);
+        let mut keep = config.clone().into_os_string();
+        keep.push(format!(".before-restore-{stamp}"));
+        let keep = std::path::PathBuf::from(keep);
+        std::fs::rename(&config, &keep).map_err(|error| error.to_string())?;
+        moved.push((config.clone(), keep));
     }
-    let key = paths::secret_key_file();
     if key.exists() {
-        let keep = std::path::PathBuf::from(format!("{}.before-restore-{stamp}", key.display()));
-        let _ = std::fs::rename(&key, keep);
+        let mut keep = key.clone().into_os_string();
+        keep.push(format!(".before-restore-{stamp}"));
+        let keep = std::path::PathBuf::from(keep);
+        std::fs::rename(&key, &keep).map_err(|error| error.to_string())?;
+        moved.push((key.clone(), keep));
     }
 
-    std::fs::copy(source.join("dsmon.db"), &database).map_err(|error| error.to_string())?;
-    std::fs::copy(source.join(".secure_settings.key"), &key).map_err(|error| error.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600));
-    }
-    let source_config = source.join("config.json");
-    if source_config.exists() {
-        std::fs::copy(&source_config, paths::config_file()).map_err(|error| error.to_string())?;
+    let copied = (|| -> Result<(), String> {
+        std::fs::copy(&source_db, &database).map_err(|error| error.to_string())?;
+        copy_private(&source_key, &key)?;
+        let source_config = source.join("config.json");
+        if source_config.exists() {
+            std::fs::copy(&source_config, &config).map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    })();
+
+    if let Err(error) = copied {
+        rollback(&moved);
+        return Err(error);
     }
 
-    let _ = std::fs::remove_file(&marker);
+    std::fs::remove_file(&marker).map_err(|error| error.to_string())?;
     Ok(Some(source))
 }
 

@@ -37,13 +37,26 @@ pub struct Message {
 }
 
 /// Hands a message to the desktop without holding up the interface: a
-/// notification service that stops answering must not freeze the window.
+/// notification service that stops answering must not freeze the window. One
+/// persistent worker drains a bounded queue; Windows balloons are serialised,
+/// so a burst cannot cover the previous balloon.
 pub fn send(message: Message) {
-    std::thread::spawn(move || {
-        if let Err(error) = platform::send(&message) {
-            let _ = storage::log_line(&format!("Notification failed: {error}"));
-        }
+    static QUEUE: std::sync::OnceLock<std::sync::mpsc::SyncSender<Message>> =
+        std::sync::OnceLock::new();
+    let sender = QUEUE.get_or_init(|| {
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<Message>(16);
+        let _ = std::thread::Builder::new()
+            .name("dsmon-notify".to_owned())
+            .spawn(move || {
+                while let Ok(message) = receiver.recv() {
+                    if let Err(error) = platform::send(&message) {
+                        let _ = storage::log_line(&format!("Notification failed: {error}"));
+                    }
+                }
+            });
+        sender
     });
+    let _ = sender.send(message);
 }
 
 /// What the last reading left behind, so the next one can tell what changed.
@@ -56,9 +69,9 @@ pub struct Watch {
     /// The reading the last judgement was passed on, so redrawing the window
     /// does not repeat a notification.
     judged: Option<DateTime<Local>>,
-    /// The day whose brisk spending has been reported, so a day is only said
-    /// once.
-    brisk_reported_on: Option<chrono::NaiveDate>,
+    /// The day each account's brisk spending was reported, so a day is only
+    /// said once per account.
+    brisk_reported_on: std::collections::BTreeMap<String, chrono::NaiveDate>,
     /// Whether the off-peak discount was in force at the last judgement, so a
     /// phase change is noticed once and only once.
     off_peak: Option<bool>,
@@ -104,7 +117,7 @@ impl Watch {
             messages.push(status);
         }
         if let Some(balance) = self.low_balance_message(snapshot, config, lang) {
-            messages.push(balance);
+            messages.extend(balance);
         }
         if let Some(budget) = self.budget_message(snapshot, config, lang) {
             messages.push(budget);
@@ -113,10 +126,10 @@ impl Watch {
             messages.push(failure);
         }
         if let Some(package) = self.package_low_message(snapshot, config, lang) {
-            messages.push(package);
+            messages.extend(package);
         }
         if let Some(brisk) = self.brisk_message(snapshot, config, lang) {
-            messages.push(brisk);
+            messages.extend(brisk);
         }
         if let Some(peak) = self.peak_message(config, lang) {
             messages.push(peak);
@@ -139,12 +152,15 @@ impl Watch {
         lang: &str,
     ) -> Option<Message> {
         let status = snapshot.service_status.as_str();
+        if status.is_empty() || status == "unknown" {
+            // A page that could not be read this time says nothing about a
+            // move: keep the last known status instead of overwriting it.
+            return None;
+        }
         let previous = self.service_status.replace(status.to_owned())?;
 
         if !config.api_alert_enabled
-            || status.is_empty()
             || previous.is_empty()
-            || status == "unknown"
             || previous == "unknown"
             || status == previous
         {
@@ -268,60 +284,78 @@ impl Watch {
         snapshot: &Snapshot,
         config: &AppConfig,
         lang: &str,
-    ) -> Option<Message> {
-        let balance_brisk = snapshot.spending_is_brisk(config);
-        let package_brisk = snapshot.package_spending_is_brisk(config);
-        if !balance_brisk && !package_brisk {
-            self.brisk_reported_on = None;
-            return None;
-        }
-
+    ) -> Vec<Message> {
         let today = Local::now().date_naive();
-        if self.brisk_reported_on == Some(today) {
-            return None;
-        }
-        self.brisk_reported_on = Some(today);
+        let mut messages = Vec::new();
 
-        if balance_brisk {
-            let (account, (currency, spent)) =
-                snapshot.today_spend.iter().find(|(id, (_, spent))| {
-                    dsmon_core::accounts::platform(config, id) == Some(storage::KEY_DEEPSEEK)
-                        && *spent >= config.brisk_threshold_yuan
-                })?;
-            return Some(Message {
-                title: tr(lang, "brisk_title").to_owned(),
-                body: format!(
-                    "{} · {} {} {}, {} {} {}",
-                    dsmon_core::accounts::label(config, account),
-                    tr(lang, "brisk_body"),
-                    format_amount(*spent),
-                    currency,
-                    tr(lang, "threshold"),
-                    format_amount(config.brisk_threshold_yuan),
-                    currency,
-                ),
-            });
+        if snapshot.spending_is_brisk(config) {
+            for (account, (currency, spent)) in &snapshot.today_spend {
+                if dsmon_core::accounts::platform(config, account) != Some(storage::KEY_DEEPSEEK)
+                    || *spent < config.brisk_threshold_yuan
+                    || self.brisk_reported_on.get(account) == Some(&today)
+                {
+                    continue;
+                }
+                self.brisk_reported_on.insert(account.clone(), today);
+                messages.push(Message {
+                    title: tr(lang, "brisk_title").to_owned(),
+                    body: format!(
+                        "{} · {} {} {}, {} {} {}",
+                        dsmon_core::accounts::label(config, account),
+                        tr(lang, "brisk_body"),
+                        format_amount(*spent),
+                        currency,
+                        tr(lang, "threshold"),
+                        format_amount(config.brisk_threshold_yuan),
+                        currency,
+                    ),
+                });
+            }
         }
 
-        let (account, (window, spent)) = snapshot
-            .package_day_spend
-            .iter()
-            .find(|(_, (_, spent))| *spent >= config.brisk_package_percent)?;
-        let platform = dsmon_core::accounts::platform(config, account)?;
-        let meta = catalog::find(platform)?;
-        Some(Message {
-            title: tr(lang, "brisk_title").to_owned(),
-            body: format!(
-                "{} · {} {}% · {} {}, {} {}%",
-                dsmon_core::accounts::label(config, account),
-                tr(lang, "brisk_body"),
-                format_amount(*spent),
-                meta.display_name,
-                tr(lang, catalog::window_label_key(window)),
-                tr(lang, "threshold"),
-                format_amount(config.brisk_package_percent),
-            ),
-        })
+        if snapshot.package_spending_is_brisk(config) {
+            for (account, (window, spent)) in &snapshot.package_day_spend {
+                if *spent < config.brisk_package_percent
+                    || self.brisk_reported_on.get(account) == Some(&today)
+                {
+                    continue;
+                }
+                let Some(platform) = dsmon_core::accounts::platform(config, account) else {
+                    continue;
+                };
+                let Some(meta) = catalog::find(platform) else {
+                    continue;
+                };
+                self.brisk_reported_on.insert(account.clone(), today);
+                messages.push(Message {
+                    title: tr(lang, "brisk_title").to_owned(),
+                    body: format!(
+                        "{} · {} {}% · {} {}, {} {}%",
+                        dsmon_core::accounts::label(config, account),
+                        tr(lang, "brisk_body"),
+                        format_amount(*spent),
+                        meta.display_name,
+                        tr(lang, catalog::window_label_key(window)),
+                        tr(lang, "threshold"),
+                        format_amount(config.brisk_package_percent),
+                    ),
+                });
+            }
+        }
+
+        // A day that no longer crosses a line forgets its record, in case the
+        // line was lowered since.
+        self.brisk_reported_on.retain(|account, _| {
+            snapshot
+                .today_spend
+                .get(account)
+                .is_some_and(|(_, spent)| *spent >= config.brisk_threshold_yuan)
+                || snapshot
+                    .package_day_spend
+                    .get(account)
+                    .is_some_and(|(_, spent)| *spent >= config.brisk_package_percent)
+        });
+        messages
     }
 
     /// One plan's window, said to be running out before it resets.
@@ -360,7 +394,7 @@ impl Watch {
         snapshot: &Snapshot,
         config: &AppConfig,
         lang: &str,
-    ) -> Option<Message> {
+    ) -> Vec<Message> {
         let low: Vec<(String, String, f64, f64)> = dsmon_core::accounts::all(config)
             .filter(|account| account.alert_enabled)
             .filter_map(|account| {
@@ -396,33 +430,36 @@ impl Watch {
 
         if low.is_empty() {
             self.low_balance_reported.clear();
-            return None;
+            return Vec::new();
         }
         self.low_balance_reported
             .retain(|account| low.iter().any(|(id, _, _, _)| id == account));
 
-        let (account, currency, total, line) = match config.alert_mode.as_str() {
-            "never" => return None,
-            "always" => low.first()?,
-            _ => low
-                .iter()
-                .find(|(id, _, _, _)| !self.low_balance_reported.contains(id))?,
-        };
-        self.low_balance_reported.insert(account.clone());
+        if config.alert_mode == "never" {
+            return Vec::new();
+        }
 
-        Some(Message {
-            title: tr(lang, "low_balance_title").to_owned(),
-            body: format!(
-                "{} · {} {} {}, {} {} {}",
-                dsmon_core::accounts::label(config, account),
-                tr(lang, "low_balance_body"),
-                format_amount(*total),
-                currency,
-                tr(lang, "threshold"),
-                format_amount(*line),
-                currency,
-            ),
-        })
+        let mut messages = Vec::new();
+        for (account, currency, total, line) in &low {
+            if config.alert_mode != "always" && self.low_balance_reported.contains(account) {
+                continue;
+            }
+            self.low_balance_reported.insert(account.clone());
+            messages.push(Message {
+                title: tr(lang, "low_balance_title").to_owned(),
+                body: format!(
+                    "{} · {} {} {}, {} {} {}",
+                    dsmon_core::accounts::label(config, account),
+                    tr(lang, "low_balance_body"),
+                    format_amount(*total),
+                    currency,
+                    tr(lang, "threshold"),
+                    format_amount(*line),
+                    currency,
+                ),
+            });
+        }
+        messages
     }
 
     /// A package window below its account's line, once while it stays there.
@@ -431,9 +468,9 @@ impl Watch {
         snapshot: &Snapshot,
         config: &AppConfig,
         lang: &str,
-    ) -> Option<Message> {
+    ) -> Vec<Message> {
         let mut reported = std::collections::BTreeSet::new();
-        let mut message = None;
+        let mut messages = Vec::new();
 
         for account in dsmon_core::accounts::all(config) {
             if !account.alert_enabled {
@@ -466,8 +503,9 @@ impl Watch {
             if entry.percent_remaining >= line {
                 continue;
             }
-            if message.is_none() && !self.package_low_reported.contains(&account.id) {
-                message = Some(Message {
+            reported.insert(account.id.clone());
+            if !self.package_low_reported.contains(&account.id) {
+                messages.push(Message {
                     title: tr(lang, "package_low_title").to_owned(),
                     body: format!(
                         "{} · {} {} {:.0}%, {} {:.0}%",
@@ -480,11 +518,10 @@ impl Watch {
                     ),
                 });
             }
-            reported.insert(account.id.clone());
         }
 
         self.package_low_reported = reported;
-        message
+        messages
     }
 
     /// An account that has failed repeatedly, said once per episode.

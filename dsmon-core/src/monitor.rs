@@ -61,6 +61,9 @@ pub struct Snapshot {
     pub checking: bool,
     /// Whether the configured key selects the demo data set.
     pub demo: bool,
+    /// Bumped on every published snapshot change, so views can skip work when
+    /// nothing moved.
+    pub revision: u64,
     /// What each balance account has cost today, keyed by account id: the
     /// currency and the amount. An account with nothing to compare — a day
     /// holding one reading, a balance that went up, or before the first poll —
@@ -281,7 +284,17 @@ fn run(config: AppConfig, receiver: Receiver<Command>, snapshot: Arc<Mutex<Snaps
                 backoff.retry_at.clear();
                 Scope::Everything
             }
-            Ok(Command::RefreshSubscriptions) => Scope::Subscriptions,
+            Ok(Command::RefreshSubscriptions) => {
+                let config = AppConfig::load();
+                for account in crate::accounts::all(&config) {
+                    if crate::catalog::find(&account.platform)
+                        .is_some_and(|meta| meta.mode == crate::catalog::Mode::Package)
+                    {
+                        backoff.retry_at.remove(&account.id);
+                    }
+                }
+                Scope::Subscriptions
+            }
             Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => return,
             Err(RecvTimeoutError::Timeout) => Scope::Everything,
         };
@@ -353,8 +366,8 @@ fn poll_once(
     let published = result.map(|outcome| {
         record_subscription_usage(&outcome.packages, config);
         let window_rates = package_rates(&outcome.packages, config);
-        let today_spend = today_spend(config);
-        let monthly_spend = monthly_spend(config);
+        let today_spend = today_spend(config, &outcome.balances);
+        let monthly_spend = monthly_spend(config, &outcome.balances);
         let package_day_spend = package_day_spend(&outcome.packages, config);
         (
             outcome,
@@ -374,10 +387,15 @@ fn poll_once(
         return;
     };
     guard.checking = false;
-    guard.last_check = Some(Local::now());
+    guard.revision = guard.revision.wrapping_add(1);
 
     match published {
         Ok((outcome, window_rates, today_spend, monthly_spend, package_day_spend)) => {
+            let has_reading = !outcome.balances.is_empty()
+                || outcome
+                    .packages
+                    .values()
+                    .any(|subscription| matches!(subscription, Subscription::Loaded(_)));
             let failures = failure_counts(&outcome, &previous, config);
             guard.balances = outcome.balances;
             guard.balance_errors = outcome.balance_errors;
@@ -390,7 +408,11 @@ fn poll_once(
             guard.monthly_spend = monthly_spend;
             guard.package_day_spend = package_day_spend;
             guard.account_failures = failures;
+            guard.demo = outcome.demo;
             guard.last_error = None;
+            if has_reading {
+                guard.last_check = Some(Local::now());
+            }
         }
         Err(error) => guard.last_error = Some(error),
     }
@@ -437,17 +459,43 @@ fn failure_counts(
 }
 
 /// What today has cost the DeepSeek account: the day's positive drops added
-/// up, in the currency they share.
+/// up, in the currency the account shows by default.
 ///
 /// The window is the calendar day, and the aggregation is the earlier
 /// build's: a drop counts, a rise (a top-up or a grant) does not — adding
 /// only the drops keeps consumption visible after a recharge, where a
 /// first-minus-last would cancel it out. A day holding one reading, and a day
 /// with no positive drop at all, say nothing rather than a confident zero.
-fn today_spend(config: &AppConfig) -> std::collections::BTreeMap<String, (String, f64)> {
+fn today_spend(
+    config: &AppConfig,
+    balances: &std::collections::BTreeMap<String, Balances>,
+) -> std::collections::BTreeMap<String, (String, f64)> {
+    let today = format!("{} 00:00:00", Local::now().format("%Y-%m-%d"));
+    spend_since(config, balances, &today, 2_000)
+}
+
+/// The month's positive drops added up, per balance account.
+fn monthly_spend(
+    config: &AppConfig,
+    balances: &std::collections::BTreeMap<String, Balances>,
+) -> std::collections::BTreeMap<String, f64> {
+    let start = format!("{}-01 00:00:00", Local::now().format("%Y-%m"));
+    spend_since(config, balances, &start, 20_000)
+        .into_iter()
+        .map(|(account_id, (_, spent))| (account_id, spent))
+        .collect()
+}
+
+/// Positive drops since `since`, per pay-as-you-go account, restricted to the
+/// currency the account currently shows first.
+fn spend_since(
+    config: &AppConfig,
+    balances: &std::collections::BTreeMap<String, Balances>,
+    since: &str,
+    limit: usize,
+) -> std::collections::BTreeMap<String, (String, f64)> {
     use crate::catalog::Mode;
 
-    let today = format!("{} 00:00:00", Local::now().format("%Y-%m-%d"));
     let mut spends = std::collections::BTreeMap::new();
     for account in crate::accounts::all(config) {
         let Some(meta) = crate::catalog::find(&account.platform) else {
@@ -456,34 +504,19 @@ fn today_spend(config: &AppConfig) -> std::collections::BTreeMap<String, (String
         if meta.mode != Mode::Payg {
             continue;
         }
-        let Ok(records) = storage::history_records_since(&account.id, &today, 2000) else {
+        let Some(account_balances) = balances.get(&account.id) else {
+            continue;
+        };
+        let Some((currency, _)) = crate::model::preferred_balance(account_balances) else {
+            continue;
+        };
+        let Ok(records) =
+            history::recent_records_since(&account.id, since, Some(currency.as_str()), limit)
+        else {
             continue;
         };
         if let Some(spend) = spent_of_day(&records) {
             spends.insert(account.id.clone(), spend);
-        }
-    }
-    spends
-}
-
-/// The month's positive drops added up, per balance account.
-fn monthly_spend(config: &AppConfig) -> std::collections::BTreeMap<String, f64> {
-    use crate::catalog::Mode;
-
-    let start = format!("{} 01 00:00:00", Local::now().format("%Y-%m"));
-    let mut spends = std::collections::BTreeMap::new();
-    for account in crate::accounts::all(config) {
-        let Some(meta) = crate::catalog::find(&account.platform) else {
-            continue;
-        };
-        if meta.mode != Mode::Payg {
-            continue;
-        }
-        let Ok(records) = storage::history_records_since(&account.id, &start, 20_000) else {
-            continue;
-        };
-        if let Some((_, spent)) = spent_of_day(&records) {
-            spends.insert(account.id.clone(), spent);
         }
     }
     spends
@@ -546,12 +579,20 @@ fn poll_subscriptions(config: &AppConfig, snapshot: &Arc<Mutex<Snapshot>>, backo
     let packages = gather_packages(platforms::effective_proxy(config), config, backoff);
     record_subscription_usage(&packages, config);
     let window_rates = package_rates(&packages, config);
+    let package_day_spend = package_day_spend(&packages, config);
+    let has_loaded = packages
+        .values()
+        .any(|subscription| matches!(subscription, Subscription::Loaded(_)));
 
     if let Ok(mut guard) = snapshot.lock() {
         guard.checking = false;
+        guard.revision = guard.revision.wrapping_add(1);
         guard.packages = packages;
         guard.window_rates = window_rates;
-        guard.last_check = Some(Local::now());
+        guard.package_day_spend = package_day_spend;
+        if has_loaded {
+            guard.last_check = Some(Local::now());
+        }
     }
 }
 
@@ -569,6 +610,7 @@ struct Outcome {
     platform_status: std::collections::BTreeMap<String, String>,
     consumption_rates: std::collections::BTreeMap<String, ConsumptionRate>,
     packages: std::collections::BTreeMap<String, Subscription<PackageQuota>>,
+    demo: bool,
 }
 
 fn gather(config: &AppConfig, backoff: &mut Backoff) -> Result<Outcome, String> {
@@ -580,18 +622,25 @@ fn gather(config: &AppConfig, backoff: &mut Backoff) -> Result<Outcome, String> 
     }
 
     let proxy = platforms::effective_proxy(config);
-    let (balances, balance_errors) = gather_balances(proxy, config, backoff);
-
-    if balances.is_empty() && balance_errors.is_empty() {
-        return Err("No balance provider is configured.".to_owned());
+    if crate::accounts::all(config).next().is_none() {
+        return Err("No account is configured.".to_owned());
     }
+    let (balances, balance_errors) = gather_balances(proxy, config, backoff);
+    let packages = gather_packages(proxy, config, backoff);
 
-    let service_status = platforms::status::fetch(proxy);
+    let deepseek_status_enabled = deepseek_configured(config);
+    let service_status = if deepseek_status_enabled {
+        platforms::status::fetch(proxy)
+    } else {
+        "unknown".to_owned()
+    };
 
     // DeepSeek and MiniMax are the two providers with a status page of their
     // own; the indicator is kept per platform so each page shows its own.
     let mut platform_status = std::collections::BTreeMap::new();
-    platform_status.insert(storage::KEY_DEEPSEEK.to_owned(), service_status.clone());
+    if deepseek_status_enabled {
+        platform_status.insert(storage::KEY_DEEPSEEK.to_owned(), service_status.clone());
+    }
     if minimax_configured(config) {
         let status = platforms::minimax::fetch_status(proxy);
         for meta in crate::catalog::implemented().filter(|meta| meta.key.starts_with("minimax_")) {
@@ -634,7 +683,8 @@ fn gather(config: &AppConfig, backoff: &mut Backoff) -> Result<Outcome, String> 
         service_status,
         platform_status,
         consumption_rates,
-        packages: gather_packages(proxy, config, backoff),
+        packages,
+        demo: false,
     })
 }
 
@@ -643,6 +693,13 @@ fn gather(config: &AppConfig, backoff: &mut Backoff) -> Result<Outcome, String> 
 fn minimax_configured(config: &AppConfig) -> bool {
     crate::accounts::all(config)
         .filter(|account| account.platform.starts_with("minimax_"))
+        .any(|account| matches!(storage::read_secret(&account.id), Ok(Some(_))))
+}
+
+/// Whether any DeepSeek account holds a key: its status page is only fetched
+/// when there is an account for it to say something about.
+fn deepseek_configured(config: &AppConfig) -> bool {
+    crate::accounts::of_platform(config, storage::KEY_DEEPSEEK)
         .any(|account| matches!(storage::read_secret(&account.id), Ok(Some(_))))
 }
 
@@ -672,17 +729,19 @@ fn gather_balances(
             errors.insert(account.id.clone(), "retrying later".to_owned());
             continue;
         }
-        let Ok(Some(key)) = storage::read_secret(&account.id) else {
-            continue;
-        };
-
-        match fetch_balance(meta.key, &key, proxy) {
-            Ok(found) => {
-                backoff.record(&account.id, true, config.interval_minutes);
-                balances.insert(account.id.clone(), found);
-            }
+        match storage::read_secret(&account.id) {
+            Ok(Some(key)) => match fetch_balance(meta.key, &key, proxy) {
+                Ok(found) => {
+                    backoff.record(&account.id, true, config.interval_minutes);
+                    balances.insert(account.id.clone(), found);
+                }
+                Err(error) => {
+                    backoff.record(&account.id, false, config.interval_minutes);
+                    errors.insert(account.id.clone(), error);
+                }
+            },
+            Ok(None) => {}
             Err(error) => {
-                backoff.record(&account.id, false, config.interval_minutes);
                 errors.insert(account.id.clone(), error);
             }
         }
@@ -771,6 +830,7 @@ fn gather_demo(config: &AppConfig, backoff: &mut Backoff) -> Result<Outcome, Str
             .map(|rate| [(account_id, rate)].into_iter().collect())
             .unwrap_or_default(),
         packages: gather_packages(platforms::effective_proxy(config), config, backoff),
+        demo: true,
     })
 }
 
@@ -795,10 +855,7 @@ fn record_subscription_usage(
         // Every window a plan reports, not just the monthly one: the
         // subscription chart and the pace both use the full set.
         let timestamp = time::now();
-        for window in ["monthly", "weekly", "5h"] {
-            let Some(entry) = quota.get(window) else {
-                continue;
-            };
+        for (window, entry) in quota {
             let (used, cap) = if platform == crate::storage::PROVIDER_OPENCODE_GO {
                 (entry.usage_percent, 100.0)
             } else {

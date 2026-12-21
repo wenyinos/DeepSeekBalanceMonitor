@@ -14,9 +14,9 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use aws_lc_rs::digest::{digest, SHA256};
+use aws_lc_rs::hmac;
 use chrono::Utc;
-use ring::digest::{digest, SHA256};
-use ring::hmac;
 use serde_json::Value;
 
 use super::{http_client, sanitize_message};

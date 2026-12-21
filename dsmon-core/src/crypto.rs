@@ -6,10 +6,11 @@
 
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
-use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
-use ring::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 
 use crate::paths;
 
@@ -19,6 +20,7 @@ const PREFIX: &[u8] = b"DSBM1";
 const AAD: &[u8] = b"deepseek-balance-monitor secure_settings api_key v1";
 const NONCE_LEN: usize = 12;
 const KEY_LEN: usize = 32;
+const TAG_LEN: usize = 16;
 
 /// Encrypts `plaintext`, returning `PREFIX || nonce || ciphertext || tag`.
 pub fn encrypt(plaintext: &str) -> Result<Vec<u8>, String> {
@@ -61,7 +63,7 @@ pub fn decrypt(blob: &[u8]) -> Result<String, String> {
 
 /// Reverses [`encrypt_with`].
 fn decrypt_with(key_bytes: &[u8; KEY_LEN], blob: &[u8]) -> Result<String, String> {
-    if blob.len() <= PREFIX.len() + NONCE_LEN || !blob.starts_with(PREFIX) {
+    if blob.len() < PREFIX.len() + NONCE_LEN + TAG_LEN || !blob.starts_with(PREFIX) {
         return Err("invalid encrypted value".to_string());
     }
 
@@ -81,6 +83,20 @@ fn decrypt_with(key_bytes: &[u8; KEY_LEN], blob: &[u8]) -> Result<String, String
     String::from_utf8(plaintext.to_vec()).map_err(|error| error.to_string())
 }
 
+/// Decrypts with a key file chosen by the caller.
+///
+/// The import path uses this to read a secret protected by the earlier build's
+/// key without adopting that key for the rest of the process. The plaintext is
+/// then re-encrypted with this build's own key.
+pub fn decrypt_with_key_file(blob: &[u8], path: &Path) -> Result<String, String> {
+    let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+    let key: [u8; KEY_LEN] = bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| "the key file is not 32 bytes".to_owned())?;
+    decrypt_with(&key, blob)
+}
+
 /// Reads the key file, generating it on first use.
 ///
 /// Several callers reach this at once in practice — the tests do, and so can
@@ -88,11 +104,29 @@ fn decrypt_with(key_bytes: &[u8; KEY_LEN], blob: &[u8]) -> Result<String, String
 /// process, and read through a helper that waits out a write in progress.
 fn load_or_create_key() -> Result<[u8; KEY_LEN], String> {
     static KEY_FILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static KEY_CACHE: std::sync::Mutex<Option<(PathBuf, SystemTime, u64, [u8; KEY_LEN])>> =
+        std::sync::Mutex::new(None);
     let _guard = KEY_FILE.lock().unwrap_or_else(|error| error.into_inner());
 
     let path = paths::secret_key_file();
+    if let Ok(metadata) = std::fs::metadata(&path) {
+        let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        if let Ok(cache) = KEY_CACHE.lock() {
+            if let Some((cached_path, cached_modified, cached_len, cached_key)) = cache.as_ref() {
+                if cached_path == &path
+                    && *cached_modified == modified
+                    && *cached_len == metadata.len()
+                    && metadata.len() == KEY_LEN as u64
+                {
+                    return Ok(*cached_key);
+                }
+            }
+        }
+    }
     if path.exists() {
-        return read_key_when_written(&path);
+        let key = read_key_when_written(&path)?;
+        cache_key(&KEY_CACHE, &path, &key);
+        return Ok(key);
     }
 
     // Making the directory and the file can both go wrong for the same reason —
@@ -116,13 +150,40 @@ fn load_or_create_key() -> Result<[u8; KEY_LEN], String> {
 
     match create_private_file(&path) {
         Ok(mut file) => {
-            file.write_all(&key).map_err(|error| error.to_string())?;
+            let written = file.write_all(&key);
+            let written = written.and_then(|()| file.sync_all());
+            if let Err(error) = written {
+                drop(file);
+                let _ = std::fs::remove_file(&path);
+                return Err(error.to_string());
+            }
+            cache_key(&KEY_CACHE, &path, &key);
             Ok(key)
         }
         // Another caller was quicker — another process (the 1.x daemon shares
         // this key file) or another thread of this one — so use what it wrote
         // rather than making a second key.
-        Err(error) => read_key_when_written(&path).map_err(|_| error.to_string()),
+        Err(error) => {
+            let key = read_key_when_written(&path).map_err(|_| error.to_string())?;
+            cache_key(&KEY_CACHE, &path, &key);
+            Ok(key)
+        }
+    }
+}
+
+/// Remembers the key together with the file state it was read from. A key
+/// file that is replaced or rewritten is noticed by its mtime and length.
+fn cache_key(
+    cache: &std::sync::Mutex<Option<(PathBuf, SystemTime, u64, [u8; KEY_LEN])>>,
+    path: &Path,
+    key: &[u8; KEY_LEN],
+) {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return;
+    };
+    let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+    if let Ok(mut cache) = cache.lock() {
+        *cache = Some((path.to_path_buf(), modified, metadata.len(), *key));
     }
 }
 
@@ -219,5 +280,15 @@ mod tests {
     fn rejects_foreign_blobs() {
         assert!(decrypt_with(&TEST_KEY, b"not-ours").is_err());
         assert!(decrypt_with(&TEST_KEY, b"DSBM1").is_err());
+    }
+
+    #[test]
+    fn rejects_a_blob_shorter_than_prefix_nonce_and_tag() {
+        let mut blob = PREFIX.to_vec();
+        blob.extend_from_slice(&[0u8; NONCE_LEN + TAG_LEN - 1]);
+        assert_eq!(
+            decrypt_with(&TEST_KEY, &blob),
+            Err("invalid encrypted value".to_owned())
+        );
     }
 }

@@ -11,12 +11,12 @@
 //! is no authentication either: a local user who could reach this port can read
 //! the database file directly, so a token would add surface and no safety.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{Datelike, Local, NaiveDate};
 use serde::{Deserialize, Serialize};
@@ -45,7 +45,7 @@ pub const DAYS: [u64; 3] = [1, 7, 30];
 const DEFAULT_DAYS: u64 = 7;
 
 /// Days of subscription history behind the activity heat map.
-const HEATMAP_DAYS: u64 = 30;
+const HEATMAP_DAYS: u64 = 36;
 
 /// Points kept per `series`. A month of readings is thousands of points and the
 /// widget draws a forty-pixel sparkline: sending them all would put tens of
@@ -55,6 +55,28 @@ const MAX_SERIES_POINTS: usize = 240;
 /// A read or write that stalls longer than this is given up on, so one stuck
 /// client cannot hold the serving thread.
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Upper bound for one request line or header line, and for the whole request
+/// head. A client cannot keep the server reading forever by streaming headers.
+const MAX_LINE_BYTES: usize = 8 * 1024;
+const MAX_REQUEST_BYTES: usize = 8 * 1024;
+
+/// How many header lines are drained at most.
+const MAX_HEADER_LINES: usize = 64;
+
+/// Deadline for one complete request: reading, building the answer and writing
+/// it back all count against the same clock.
+const REQUEST_DEADLINE: Duration = Duration::from_secs(5);
+
+/// Connections served at the same time; further connections are refused rather
+/// than piling up threads.
+const MAX_CONCURRENT_CONNECTIONS: usize = 4;
+
+/// `/check` asks for a poll at most once per this many seconds.
+const CHECK_COOLDOWN_SECS: i64 = 5;
+
+/// Largest response body the client accepts from the application.
+const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // The payload
@@ -125,10 +147,12 @@ pub struct Platform {
     pub windows: Vec<Window>,
     /// The platform's own status-page indicator, when it has a status page
     /// (DeepSeek and MiniMax); absent for providers without one.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub service_status: Option<String>,
     pub series: Vec<Point>,
     pub daily: Vec<Day>,
     /// What this account has spent today, when there is a figure.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub today_spend: Option<Spend>,
 }
 
@@ -188,27 +212,20 @@ pub fn payload(snapshot: &crate::monitor::Snapshot, config: &AppConfig, days: u6
     } else {
         DEFAULT_DAYS
     };
+    let configured = storage::read_all_secrets().unwrap_or_default();
     let platforms: Vec<Platform> = crate::accounts::all(config)
         .filter(|account| account.show_in_widget)
         .filter(|account| catalog::find(&account.platform).is_some_and(|meta| meta.implemented))
-        .filter(|account| matches!(storage::read_secret(&account.id), Ok(Some(_))))
+        .filter(|account| configured.contains_key(&account.id))
         .map(|account| platform(snapshot, account, days))
         .collect();
 
     // Kept at the top level for clients that read the single figure of v2;
-    // an account's own figure is on its entry.
-    let today_spend = snapshot
-        .today_spend
+    // an account's own figure is on its entry. It follows the same filtered,
+    // configured order the entries do.
+    let today_spend = platforms
         .iter()
-        .next()
-        .map(|(account_id, (currency, amount))| Spend {
-            platform: crate::accounts::platform(config, account_id)
-                .unwrap_or("")
-                .to_owned(),
-            account_id: account_id.clone(),
-            currency: currency.clone(),
-            amount: *amount,
-        });
+        .find_map(|platform| platform.today_spend.clone());
 
     Payload {
         version: VERSION,
@@ -264,7 +281,11 @@ fn platform(
 
     match meta.mode {
         Mode::Payg => {
-            if let Some(balances) = snapshot.balances.get(&account.id) {
+            let balances = snapshot.balances.get(&account.id);
+            let preferred_currency = balances
+                .and_then(|balances| crate::model::preferred_balance(balances))
+                .map(|(currency, _)| currency.clone());
+            if let Some(balances) = balances {
                 platform.balances = balances
                     .iter()
                     .map(|(currency, balance)| BalanceEntry {
@@ -274,6 +295,13 @@ fn platform(
                         granted_balance: balance.granted_balance,
                     })
                     .collect();
+                if let Some(index) = platform
+                    .balances
+                    .iter()
+                    .position(|entry| Some(&entry.currency) == preferred_currency.as_ref())
+                {
+                    platform.balances.swap(0, index);
+                }
             }
             platform.rate = snapshot
                 .consumption_rates
@@ -283,7 +311,7 @@ fn platform(
                     busy_hours_left: rate.busy_hours_left,
                     currency: rate.currency.clone(),
                 });
-            platform.series = balance_series(&account.id, days);
+            platform.series = balance_series(&account.id, days, preferred_currency.as_deref());
         }
         Mode::Package => {
             // A window the provider does not report is left out; the client
@@ -302,16 +330,26 @@ fn platform(
                     })
                     .collect();
             }
-            platform.daily = activity(&account.id, meta.key);
+            let window = match snapshot.packages.get(&account.id) {
+                Some(Subscription::Loaded(quota)) => crate::model::main_window(quota),
+                _ => None,
+            };
+            if let Some(window) = window {
+                platform.daily = activity(&account.id, meta.key, window);
+            }
         }
     }
 
     platform
 }
 
-/// The balance curve over `days`, thinned to what a sparkline needs.
-fn balance_series(account_id: &str, days: u64) -> Vec<Point> {
-    let records = match storage::history_records(account_id, days, None, 20_000) {
+/// The balance curve over `days`, restricted to the preferred currency and
+/// thinned to what a sparkline needs.
+fn balance_series(account_id: &str, days: u64, currency: Option<&str>) -> Vec<Point> {
+    let Some(currency) = currency else {
+        return Vec::new();
+    };
+    let records = match history::recent_records(account_id, days, Some(currency), 20_000) {
         Ok(records) => records,
         Err(_) => return Vec::new(),
     };
@@ -328,25 +366,31 @@ fn balance_series(account_id: &str, days: u64) -> Vec<Point> {
     thinned(points)
 }
 
-/// Evenly thins a series, always keeping the last point.
+/// Evenly thins a series to at most `MAX_SERIES_POINTS`, keeping the last
+/// point.
 fn thinned(points: Vec<Point>) -> Vec<Point> {
     if points.len() <= MAX_SERIES_POINTS {
         return points;
     }
-    let step = points.len().div_ceil(MAX_SERIES_POINTS);
     let last = points.len() - 1;
-    points
-        .into_iter()
+    let step = points.len().div_ceil(MAX_SERIES_POINTS);
+    let mut kept: Vec<Point> = points
+        .iter()
         .enumerate()
-        .filter(|(index, _)| index % step == 0 || *index == last)
-        .map(|(_, point)| point)
-        .collect()
+        .filter(|(index, _)| index % step == 0 && *index != last)
+        .map(|(_, point)| point.clone())
+        .collect();
+    if kept.len() > MAX_SERIES_POINTS - 1 {
+        kept.truncate(MAX_SERIES_POINTS - 1);
+    }
+    kept.push(points[last].clone());
+    kept
 }
 
 /// Per-day consumption, as the heat map draws it.
-fn activity(account_id: &str, provider: &str) -> Vec<Day> {
+fn activity(account_id: &str, provider: &str, window: &str) -> Vec<Day> {
     let points =
-        match storage::subscription_usage_history(account_id, provider, "monthly", HEATMAP_DAYS) {
+        match storage::subscription_usage_history(account_id, provider, window, HEATMAP_DAYS) {
             Ok(points) => points,
             Err(_) => return Vec::new(),
         };
@@ -411,6 +455,9 @@ fn start_on(handle: MonitorHandle, port: u16) -> Result<Server, String> {
         .unwrap_or(port);
     let stop = Arc::new(AtomicBool::new(false));
     let thread_stop = Arc::clone(&stop);
+    let cache: ResponseCache = Arc::new(Mutex::new(None));
+    let last_check = Arc::new(AtomicI64::new(0));
+    let active = Arc::new(AtomicUsize::new(0));
 
     let thread = thread::Builder::new()
         .name("dsmon-widget-api".to_owned())
@@ -419,14 +466,39 @@ fn start_on(handle: MonitorHandle, port: u16) -> Result<Server, String> {
                 if thread_stop.load(Ordering::Relaxed) {
                     return;
                 }
-                if let Ok(mut stream) = stream {
-                    // One request at a time is enough — they are tiny and come
-                    // from the same machine — but a client that stalls must not
-                    // hold the loop, hence the timeouts.
-                    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-                    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-                    let _ = serve_one(&handle, &mut stream);
+                let Ok(stream) = stream else {
+                    continue;
+                };
+                // Reserve one of the four slots before spawning anything; a
+                // busy or stalled client is turned away instead of growing a
+                // thread per connection.
+                if active
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                        (count < MAX_CONCURRENT_CONNECTIONS).then_some(count + 1)
+                    })
+                    .is_err()
+                {
+                    drop(stream);
+                    continue;
                 }
+                let guard = ActiveGuard(Arc::clone(&active));
+                let connection_handle = handle.clone();
+                let connection_cache = Arc::clone(&cache);
+                let connection_last_check = Arc::clone(&last_check);
+                let _ = thread::Builder::new()
+                    .name("dsmon-widget-api-conn".to_owned())
+                    .spawn(move || {
+                        let _guard = guard;
+                        let mut stream = stream;
+                        let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+                        let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+                        let _ = serve_one(
+                            &connection_handle,
+                            &mut stream,
+                            &connection_cache,
+                            &connection_last_check,
+                        );
+                    });
             }
         })
         .map_err(|error| error.to_string())?;
@@ -438,64 +510,273 @@ fn start_on(handle: MonitorHandle, port: u16) -> Result<Server, String> {
     })
 }
 
-fn serve_one(handle: &MonitorHandle, stream: &mut TcpStream) -> std::io::Result<()> {
-    let line = match request_line(stream) {
-        Some(line) => line,
-        None => return Ok(()),
+/// Keeps the concurrent-connection counter honest even if a handler panics.
+struct ActiveGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn serve_one(
+    handle: &MonitorHandle,
+    stream: &mut TcpStream,
+    cache: &ResponseCache,
+    last_check: &AtomicI64,
+) -> std::io::Result<()> {
+    let deadline = Instant::now() + REQUEST_DEADLINE;
+    let head = match read_request_head(stream, deadline) {
+        Ok(Some(head)) => head,
+        Ok(None) => return Ok(()),
+        Err(HeadError::TooLarge) => {
+            return respond(
+                stream,
+                "400 Bad Request",
+                r#"{"error":"request too large"}"#,
+                deadline,
+            );
+        }
+        Err(HeadError::BadRequest) => {
+            return respond(
+                stream,
+                "400 Bad Request",
+                r#"{"error":"malformed request"}"#,
+                deadline,
+            );
+        }
+        Err(HeadError::Timeout) => return Ok(()),
+        Err(HeadError::Io(error)) => return Err(error),
     };
 
-    match parse_request(&line) {
+    match parse_request(&head.line, &head.host) {
         Request::Status { days } => {
-            let payload = current(handle, days);
-            let body = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
-            respond(stream, "200 OK", &body)
+            let body = cached_response(handle, cache, days);
+            respond(stream, "200 OK", &body, deadline)
         }
         Request::Check { days } => {
             // Asked for a poll, but answered straight away: the widget shows the
-            // reading it has and picks the new one up on its next request.
-            handle.refresh();
-            let payload = current(handle, days);
-            let body = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
-            respond(stream, "200 OK", &body)
+            // reading it has and picks the new one up on its next request. A
+            // busy widget asking every couple of seconds must not queue a poll
+            // each time.
+            if refresh_allowed(last_check, Local::now().timestamp()) {
+                handle.refresh();
+            }
+            let body = cached_response(handle, cache, days);
+            respond(stream, "200 OK", &body, deadline)
         }
-        Request::NotFound => respond(stream, "404 Not Found", r#"{"error":"unknown path"}"#),
+        Request::NotFound => respond(
+            stream,
+            "404 Not Found",
+            r#"{"error":"unknown path"}"#,
+            deadline,
+        ),
         Request::NotAllowed => respond(
             stream,
             "405 Method Not Allowed",
             r#"{"error":"only GET is served"}"#,
+            deadline,
+        ),
+        Request::Forbidden => respond(
+            stream,
+            "403 Forbidden",
+            r#"{"error":"host not allowed"}"#,
+            deadline,
         ),
     }
 }
 
-/// The configuration is read per request, so a language or settings change in
-/// the application reaches the widget without either side talking to the other.
-fn current(handle: &MonitorHandle, days: u64) -> Payload {
-    payload(&handle.snapshot(), &AppConfig::load(), days)
+/// Refreshes are rate-limited so a widget polling every two seconds cannot
+/// flood the poller: the slot is claimed atomically, and only the request that
+/// wins it asks for a poll.
+fn refresh_allowed(last_check: &AtomicI64, now: i64) -> bool {
+    let previous = last_check.load(Ordering::Relaxed);
+    if now.saturating_sub(previous) < CHECK_COOLDOWN_SECS {
+        return false;
+    }
+    last_check
+        .compare_exchange(previous, now, Ordering::AcqRel, Ordering::Relaxed)
+        .is_ok()
 }
 
-/// Reads the request line, then drains the headers so the client is not left
-/// writing into a closed socket.
-fn request_line(stream: &TcpStream) -> Option<String> {
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    if reader.read_line(&mut line).ok()? == 0 {
-        return None;
-    }
-    let mut header = String::new();
-    // Bounded: a request with no blank line must not be read forever.
-    for _ in 0..64 {
-        header.clear();
-        match reader.read_line(&mut header) {
-            Ok(0) => break,
-            Ok(_) if header.trim().is_empty() => break,
-            Ok(_) => continue,
-            Err(_) => break,
+/// Serialized answers, keyed by the last poll and the configuration file's
+/// mtime. A hit skips loading the configuration and every database query the
+/// payload builder makes.
+type ResponseCache = Arc<Mutex<Option<(CacheKey, String)>>>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CacheKey {
+    last_check_ms: Option<i64>,
+    config_mtime: Option<SystemTime>,
+    days: u64,
+}
+
+fn cached_response(handle: &MonitorHandle, cache: &ResponseCache, days: u64) -> String {
+    let snapshot = handle.snapshot();
+    let key = CacheKey {
+        last_check_ms: snapshot
+            .last_check
+            .as_ref()
+            .map(|checked| checked.timestamp_millis()),
+        config_mtime: config_mtime(),
+        days,
+    };
+    if let Ok(guard) = cache.lock() {
+        if let Some((cached, body)) = guard.as_ref() {
+            if *cached == key {
+                return body.clone();
+            }
         }
     }
-    Some(line.trim_end().to_owned())
+
+    let payload = payload(&snapshot, &AppConfig::load(), days);
+    let body = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((key, body.clone()));
+    }
+    body
 }
 
-fn respond(stream: &mut TcpStream, status: &str, body: &str) -> std::io::Result<()> {
+fn config_mtime() -> Option<SystemTime> {
+    std::fs::metadata(crate::paths::config_file())
+        .and_then(|metadata| metadata.modified())
+        .ok()
+}
+
+/// One request head as read from the socket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RequestHead {
+    line: String,
+    /// Empty when the request carried no `Host` header.
+    host: String,
+}
+
+enum HeadError {
+    Io(io::Error),
+    TooLarge,
+    BadRequest,
+    Timeout,
+}
+
+/// Reads the request line and headers up to the blank line, enforcing the line
+/// and total byte limits and the shared deadline on every read.
+fn read_request_head(
+    mut stream: &TcpStream,
+    deadline: Instant,
+) -> Result<Option<RequestHead>, HeadError> {
+    let mut bytes = Vec::with_capacity(256);
+    let mut chunk = [0u8; 512];
+    loop {
+        if bytes.len() > MAX_REQUEST_BYTES {
+            return Err(HeadError::TooLarge);
+        }
+        if let Some(end) = head_end(&bytes) {
+            return parse_request_head(&bytes[..end]).map(Some);
+        }
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or(HeadError::Timeout)?;
+        stream
+            .set_read_timeout(Some(remaining.min(IO_TIMEOUT)))
+            .map_err(HeadError::Io)?;
+        let room = MAX_REQUEST_BYTES + 1 - bytes.len();
+        let want = room.min(chunk.len());
+        let read = match stream.read(&mut chunk[..want]) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err(HeadError::Timeout);
+            }
+            Err(error) => return Err(HeadError::Io(error)),
+        };
+        bytes.extend_from_slice(&chunk[..read]);
+    }
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    if bytes.len() > MAX_REQUEST_BYTES {
+        return Err(HeadError::TooLarge);
+    }
+    parse_request_head(&bytes).map(Some)
+}
+
+/// End of the request head: the blank line after the headers, or the end of a
+/// request line that carried no headers at all.
+fn head_end(bytes: &[u8]) -> Option<usize> {
+    let crlf = bytes
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|index| index + 4);
+    let lf = bytes
+        .windows(2)
+        .position(|window| window == b"\n\n")
+        .map(|index| index + 2);
+    match (crlf, lf) {
+        (Some(first), Some(second)) => Some(first.min(second)),
+        (first, second) => first.or(second),
+    }
+}
+
+fn parse_request_head(bytes: &[u8]) -> Result<RequestHead, HeadError> {
+    if bytes.len() > MAX_REQUEST_BYTES {
+        return Err(HeadError::TooLarge);
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| HeadError::BadRequest)?;
+    let mut lines = text.lines();
+    let line = lines.next().unwrap_or_default();
+    if line.len() > MAX_LINE_BYTES {
+        return Err(HeadError::TooLarge);
+    }
+    if line.trim().is_empty() {
+        return Err(HeadError::BadRequest);
+    }
+
+    let mut host = None;
+    let mut header_lines = 0usize;
+    for header in lines {
+        if header.len() > MAX_LINE_BYTES {
+            return Err(HeadError::TooLarge);
+        }
+        if header.trim().is_empty() {
+            break;
+        }
+        header_lines += 1;
+        if header_lines > MAX_HEADER_LINES {
+            return Err(HeadError::BadRequest);
+        }
+        if let Some((name, value)) = header.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("host") {
+                if host.is_some() {
+                    return Err(HeadError::BadRequest);
+                }
+                host = Some(value.trim().to_owned());
+            }
+        }
+    }
+
+    Ok(RequestHead {
+        line: line.trim_end().to_owned(),
+        host: host.unwrap_or_default(),
+    })
+}
+
+fn respond(
+    stream: &mut TcpStream,
+    status: &str,
+    body: &str,
+    deadline: Instant,
+) -> std::io::Result<()> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Ok(());
+    }
+    stream.set_write_timeout(Some(remaining.min(IO_TIMEOUT)))?;
     write!(
         stream,
         "HTTP/1.1 {status}\r\n\
@@ -515,9 +796,13 @@ enum Request {
     Check { days: u64 },
     NotFound,
     NotAllowed,
+    Forbidden,
 }
 
-fn parse_request(line: &str) -> Request {
+fn parse_request(line: &str, host: &str) -> Request {
+    if !host_allowed(host) {
+        return Request::Forbidden;
+    }
     let mut parts = line.split_whitespace();
     let method = parts.next().unwrap_or_default();
     let target = parts.next().unwrap_or_default();
@@ -544,6 +829,28 @@ fn parse_request(line: &str) -> Request {
     }
 }
 
+/// Only an empty host (HTTP/1.0 clients) or the loopback names this interface
+/// listens on are accepted; a browser page on another host must not reach it.
+fn host_allowed(host: &str) -> bool {
+    let host = host.trim();
+    if host.is_empty() {
+        return true;
+    }
+    let (name, port) = match host.rsplit_once(':') {
+        Some((name, port)) => (name, Some(port)),
+        None => (host, None),
+    };
+    if let Some(port) = port {
+        if port.is_empty()
+            || !port.bytes().all(|byte| byte.is_ascii_digit())
+            || port.parse::<u16>().is_err()
+        {
+            return false;
+        }
+    }
+    name.eq_ignore_ascii_case("localhost") || name == "127.0.0.1"
+}
+
 // ---------------------------------------------------------------------------
 // Reading it, for a client on this machine
 // ---------------------------------------------------------------------------
@@ -562,14 +869,25 @@ pub fn get(port: u16, path: &str) -> Result<String, String> {
     stream
         .set_read_timeout(Some(IO_TIMEOUT))
         .map_err(|error| error.to_string())?;
+    stream
+        .set_write_timeout(Some(IO_TIMEOUT))
+        .map_err(|error| error.to_string())?;
 
     write!(stream, "GET {path} HTTP/1.0\r\nConnection: close\r\n\r\n")
         .map_err(|error| error.to_string())?;
 
-    let mut response = String::new();
+    // Read at most one byte past the limit so an oversized reply is noticed
+    // instead of being loaded into memory in full.
+    let mut bytes = Vec::new();
     stream
-        .read_to_string(&mut response)
+        .by_ref()
+        .take(MAX_RESPONSE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
         .map_err(|error| error.to_string())?;
+    if bytes.len() > MAX_RESPONSE_BYTES {
+        return Err("the reply was too large".to_owned());
+    }
+    let response = String::from_utf8(bytes).map_err(|error| error.to_string())?;
 
     let (head, body) = response
         .split_once("\r\n\r\n")
@@ -620,39 +938,169 @@ mod tests {
     #[test]
     fn a_request_line_says_what_to_serve() {
         assert_eq!(
-            parse_request("GET /widget-status HTTP/1.1"),
+            parse_request("GET /widget-status HTTP/1.1", ""),
             Request::Status { days: DEFAULT_DAYS }
         );
         assert_eq!(
-            parse_request("GET /widget-status?days=30 HTTP/1.1"),
+            parse_request("GET /widget-status?days=30 HTTP/1.1", ""),
             Request::Status { days: 30 }
         );
         assert_eq!(
-            parse_request("GET /check?lang=zh HTTP/1.1"),
+            parse_request("GET /check?lang=zh HTTP/1.1", ""),
             Request::Check { days: DEFAULT_DAYS }
         );
-        assert_eq!(parse_request("GET /nonsense HTTP/1.1"), Request::NotFound);
         assert_eq!(
-            parse_request("POST /widget-status HTTP/1.1"),
+            parse_request("GET /nonsense HTTP/1.1", ""),
+            Request::NotFound
+        );
+        assert_eq!(
+            parse_request("POST /widget-status HTTP/1.1", ""),
             Request::NotAllowed
         );
         // A range nobody offers, and a range that is not a number, both fall
         // back rather than erroring.
         assert_eq!(
-            parse_request("GET /widget-status?days=9 HTTP/1.1"),
+            parse_request("GET /widget-status?days=9 HTTP/1.1", ""),
             Request::Status { days: DEFAULT_DAYS }
         );
         assert_eq!(
-            parse_request("GET /widget-status?days=soon HTTP/1.1"),
+            parse_request("GET /widget-status?days=soon HTTP/1.1", ""),
             Request::Status { days: DEFAULT_DAYS }
         );
+    }
+
+    #[test]
+    fn only_loopback_host_headers_are_served() {
+        for host in [
+            "",
+            "127.0.0.1",
+            "127.0.0.1:18964",
+            "localhost",
+            "LOCALHOST:18964",
+        ] {
+            assert!(host_allowed(host), "{host:?}");
+        }
+        for host in [
+            "example.com",
+            "192.168.1.10:18964",
+            "localhost.evil",
+            "127.0.0.1.evil",
+            "127.0.0.2",
+            "localhost:",
+            "localhost:not-a-port",
+            "localhost:99999",
+            "[::1]:18964",
+        ] {
+            assert!(!host_allowed(host), "{host:?}");
+        }
+
+        assert_eq!(
+            parse_request("GET /widget-status HTTP/1.1", "example.com"),
+            Request::Forbidden
+        );
+        assert_eq!(
+            parse_request("GET /widget-status HTTP/1.1", "127.0.0.1:18964"),
+            Request::Status { days: DEFAULT_DAYS }
+        );
+    }
+
+    #[test]
+    fn a_request_head_is_parsed_and_bounded() {
+        let head =
+            parse_request_head(b"GET /widget-status HTTP/1.1\r\nHost: 127.0.0.1:18964\r\n\r\n")
+                .expect("a valid head");
+        assert_eq!(head.line, "GET /widget-status HTTP/1.1");
+        assert_eq!(head.host, "127.0.0.1:18964");
+
+        let head = parse_request_head(b"GET /widget-status HTTP/1.0\r\n\r\n")
+            .expect("a head without Host");
+        assert_eq!(head.host, "");
+
+        let duplicate = b"GET / HTTP/1.1\r\nHost: localhost\r\nhost: localhost\r\n\r\n";
+        assert!(matches!(
+            parse_request_head(duplicate),
+            Err(HeadError::BadRequest)
+        ));
+        assert!(matches!(
+            parse_request_head(&[0xff, b'\n']),
+            Err(HeadError::BadRequest)
+        ));
+
+        let mut large_line = b"GET /".to_vec();
+        large_line.resize(MAX_LINE_BYTES + 1, b'a');
+        large_line.extend_from_slice(b" HTTP/1.1\r\n\r\n");
+        assert!(matches!(
+            parse_request_head(&large_line),
+            Err(HeadError::TooLarge)
+        ));
+
+        let mut large_head = b"GET / HTTP/1.1\r\n".to_vec();
+        while large_head.len() <= MAX_REQUEST_BYTES {
+            large_head.extend_from_slice(b"X: y\r\n");
+        }
+        assert!(matches!(
+            parse_request_head(&large_head),
+            Err(HeadError::TooLarge)
+        ));
+
+        let mut many_headers = b"GET / HTTP/1.1\r\n".to_vec();
+        for _ in 0..=MAX_HEADER_LINES {
+            many_headers.extend_from_slice(b"X: y\r\n");
+        }
+        assert!(matches!(
+            parse_request_head(&many_headers),
+            Err(HeadError::BadRequest)
+        ));
+    }
+
+    #[test]
+    fn reading_a_request_head_stops_at_the_size_limit() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a listener");
+        let port = listener.local_addr().expect("an address").port();
+        let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).expect("a client");
+        let (server_stream, _) = listener.accept().expect("an accepted connection");
+        let sender = thread::spawn(move || {
+            let _ = client.write_all(b"GET / HTTP/1.1\r\n");
+            let _ = client.write_all(&vec![b'a'; MAX_REQUEST_BYTES]);
+        });
+
+        let result = read_request_head(&server_stream, Instant::now() + Duration::from_secs(2));
+        assert!(matches!(result, Err(HeadError::TooLarge)));
+        let _ = sender.join();
+    }
+
+    #[test]
+    fn a_reply_above_the_client_limit_is_refused() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a listener");
+        let port = listener.local_addr().expect("an address").port();
+        let writer = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut request = [0u8; 128];
+                let _ = stream.read(&mut request);
+                let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+                let _ = stream.write_all(&vec![b'a'; MAX_RESPONSE_BYTES + 1]);
+            }
+        });
+
+        let error = get(port, "/widget-status").expect_err("the oversized reply fails");
+        assert!(error.contains("too large"), "{error}");
+        let _ = writer.join();
+    }
+
+    #[test]
+    fn repeated_checks_share_a_cooldown() {
+        let last = AtomicI64::new(0);
+        assert!(refresh_allowed(&last, 1_000));
+        assert!(!refresh_allowed(&last, 1_004));
+        assert!(refresh_allowed(&last, 1_005));
     }
 
     #[test]
     fn a_long_series_is_thinned_and_keeps_its_last_point() {
         let points: Vec<Point> = (0..10_000).map(point).collect();
         let kept = thinned(points);
-        assert!(kept.len() <= MAX_SERIES_POINTS + 1, "{}", kept.len());
+        assert!(kept.len() <= MAX_SERIES_POINTS, "{}", kept.len());
         assert_eq!(kept.last().map(|point| point.t), Some(9_999));
         assert_eq!(kept.first().map(|point| point.t), Some(0));
 
@@ -733,16 +1181,11 @@ mod tests {
         assert!(payload.checking);
         assert_eq!(payload.lang, config.ui_language);
 
-        // What the day has cost so far, and whose day it is: the widget shows
-        // it on that platform's card and no other.
-        let spend = payload.today_spend.as_ref().expect("the day's spending");
-        assert_eq!(spend.platform, "deepseek");
-        assert_eq!(spend.currency, "CNY");
-        assert_eq!(spend.amount, 12.5);
-
-        // No key is stored in this scratch directory, so the widget is told
-        // about no platform at all — the same rule the sidebar follows.
+        // The top-level compatibility figure follows the filtered platforms,
+        // and no key is stored in this scratch directory, so the widget is
+        // told about no platform at all — the same rule the sidebar follows.
         assert!(payload.platforms.is_empty());
+        assert!(payload.today_spend.is_none());
     }
 
     /// Two keys of one provider are two entries, each with its own name and
@@ -802,6 +1245,13 @@ mod tests {
                 .as_ref()
                 .map(|spend| spend.account_id.as_str()),
             Some("second")
+        );
+        assert_eq!(
+            payload
+                .today_spend
+                .as_ref()
+                .map(|spend| spend.account_id.as_str()),
+            Some("deepseek")
         );
 
         for id in ["deepseek", "second"] {

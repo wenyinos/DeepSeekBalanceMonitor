@@ -224,6 +224,11 @@ pub fn tr(lang: &str, key: &str) -> &'static str {
             ("en", "widget_today_spend") => "Spent today",
             ("en", "widget_provider_note") => "Not reported by API",
             ("en", "widget_activity") => "Activity",
+            ("en", "widget_activity_span") => "Last 35 days",
+            ("en", "widget_activity_active") => "Active",
+            ("en", "widget_activity_peak") => "Peak",
+            ("en", "widget_group_total") => "Total",
+            ("en", "widget_group_peak") => "Highest",
             ("en", "widget_tab_all") => "All",
             ("en", "widget_tab_daily") => "Daily",
             ("en", "widget_tab_weekly") => "Weekly",
@@ -462,6 +467,11 @@ pub fn tr(lang: &str, key: &str) -> &'static str {
             (_, "widget_today_spend") => "今日消耗",
             (_, "widget_provider_note") => "该平台不提供此窗口",
             (_, "widget_activity") => "额度活动",
+            (_, "widget_activity_span") => "近35天",
+            (_, "widget_activity_active") => "活跃",
+            (_, "widget_activity_peak") => "峰值",
+            (_, "widget_group_total") => "合计",
+            (_, "widget_group_peak") => "最高",
             (_, "widget_tab_all") => "全部",
             (_, "widget_tab_daily") => "每日",
             (_, "widget_tab_weekly") => "每周",
@@ -592,7 +602,7 @@ mod tests {
     /// Every key the interface asks for, written out because the table is a
     /// match statement and cannot be listed from the code. A missing row fails
     /// here rather than showing up as a blank button.
-    const USED_KEYS: [&str; 186] = [
+    const USED_KEYS: [&str; 191] = [
         "alert_mode_label",
         "api_alert_label",
         "api_degraded_msg",
@@ -719,6 +729,11 @@ mod tests {
         "trend_needs_data",
         "unset_keys",
         "widget_activity",
+        "widget_activity_span",
+        "widget_activity_active",
+        "widget_activity_peak",
+        "widget_group_total",
+        "widget_group_peak",
         "widget_connected",
         "widget_last_update",
         "widget_no_platforms",

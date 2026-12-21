@@ -45,6 +45,12 @@ struct Items {
     quit: MenuItem,
 }
 
+impl Drop for TrayHandle {
+    fn drop(&mut self) {
+        crate::notify::windows::forget_icon();
+    }
+}
+
 impl Items {
     /// The entries whose wording never changes with the state. The widget's is
     /// relabelled from [`TrayHandle::set_widget`] instead.
