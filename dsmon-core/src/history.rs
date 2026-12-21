@@ -53,18 +53,18 @@ pub fn summarize_history(records: &[HistoryRecord]) -> Vec<HistorySummary> {
 
 /// Busy-hour rate over the last `hours`, for the most recently seen currency.
 pub fn consumption_rate(
-    platform: &str,
+    account_id: &str,
     hours: i64,
     interval_minutes: u64,
 ) -> Result<Option<ConsumptionRate>, String> {
     let conn = storage::open_db()?;
     let currency = match conn.query_row(
         "SELECT currency FROM balance_history
-         WHERE platform = ?1
+         WHERE account_id = ?1
          GROUP BY currency
          ORDER BY MAX(timestamp) DESC, MAX(total) DESC
          LIMIT 1",
-        rusqlite::params![platform],
+        rusqlite::params![account_id],
         |row| row.get::<_, String>(0),
     ) {
         Ok(value) => value,
@@ -77,12 +77,12 @@ pub fn consumption_rate(
         .prepare(
             "SELECT timestamp, currency, total, topped, granted, service_status
              FROM balance_history
-             WHERE platform = ?1 AND timestamp >= ?2 AND currency = ?3
+             WHERE account_id = ?1 AND timestamp >= ?2 AND currency = ?3
              ORDER BY timestamp ASC",
         )
         .map_err(|error| error.to_string())?;
     let rows = stmt
-        .query_map(rusqlite::params![platform, cutoff, currency], |row| {
+        .query_map(rusqlite::params![account_id, cutoff, currency], |row| {
             Ok(HistoryRecord {
                 timestamp: row.get(0)?,
                 currency: row.get(1)?,
@@ -103,11 +103,11 @@ pub fn consumption_rate(
 
 /// Seven days of data, widening to the retention window when that is empty.
 pub fn consumption_rate_with_fallback(
-    platform: &str,
+    account_id: &str,
     retention_days: u64,
     interval_minutes: u64,
 ) -> Result<Option<ConsumptionRate>, String> {
-    if let Some(rate) = consumption_rate(platform, 7 * 24, interval_minutes)? {
+    if let Some(rate) = consumption_rate(account_id, 7 * 24, interval_minutes)? {
         return Ok(Some(rate));
     }
 
@@ -118,7 +118,93 @@ pub fn consumption_rate_with_fallback(
     if fallback_hours <= 7 * 24 {
         return Ok(None);
     }
-    consumption_rate(platform, fallback_hours, interval_minutes)
+    consumption_rate(account_id, fallback_hours, interval_minutes)
+}
+
+/// The newest `limit` readings within `days`, optionally filtered to one
+/// currency, oldest first.
+///
+/// Unlike `storage::history_records_since`, the limit keeps the latest rows:
+/// truncation happens before the order is turned back to ascending, so a long
+/// history cannot hide today's readings behind older ones.
+pub fn recent_records(
+    account_id: &str,
+    days: u64,
+    currency: Option<&str>,
+    limit: usize,
+) -> Result<Vec<HistoryRecord>, String> {
+    let cutoff = time::format_local(Local::now() - ChronoDuration::days(days as i64));
+    recent_records_since(account_id, &cutoff, currency, limit)
+}
+
+/// The newest `limit` readings from `since` onward, optionally filtered to one
+/// currency, oldest first.
+pub fn recent_records_since(
+    account_id: &str,
+    since: &str,
+    currency: Option<&str>,
+    limit: usize,
+) -> Result<Vec<HistoryRecord>, String> {
+    let conn = storage::open_db()?;
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let mut records = Vec::new();
+
+    match currency {
+        Some(currency) => {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT timestamp, currency, total, topped, granted, service_status FROM (
+                        SELECT timestamp, currency, total, topped, granted, service_status
+                        FROM balance_history
+                        WHERE account_id = ?1 AND timestamp >= ?2 AND currency = ?3
+                        ORDER BY timestamp DESC
+                        LIMIT ?4
+                     ) ORDER BY timestamp ASC",
+                )
+                .map_err(|error| error.to_string())?;
+            let rows = stmt
+                .query_map(
+                    rusqlite::params![account_id, since, currency, limit],
+                    record_from_row,
+                )
+                .map_err(|error| error.to_string())?;
+            for row in rows {
+                records.push(row.map_err(|error| error.to_string())?);
+            }
+        }
+        None => {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT timestamp, currency, total, topped, granted, service_status FROM (
+                        SELECT timestamp, currency, total, topped, granted, service_status
+                        FROM balance_history
+                        WHERE account_id = ?1 AND timestamp >= ?2
+                        ORDER BY timestamp DESC
+                        LIMIT ?3
+                     ) ORDER BY timestamp ASC",
+                )
+                .map_err(|error| error.to_string())?;
+            let rows = stmt
+                .query_map(rusqlite::params![account_id, since, limit], record_from_row)
+                .map_err(|error| error.to_string())?;
+            for row in rows {
+                records.push(row.map_err(|error| error.to_string())?);
+            }
+        }
+    }
+
+    Ok(records)
+}
+
+fn record_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryRecord> {
+    Ok(HistoryRecord {
+        timestamp: row.get(0)?,
+        currency: row.get(1)?,
+        total: row.get(2)?,
+        topped: row.get(3)?,
+        granted: row.get(4)?,
+        service_status: row.get(5)?,
+    })
 }
 
 /// Estimates the burn rate from `total` readings.
@@ -232,7 +318,9 @@ pub fn consumption_rate_from_records(
             } else if let Some(run_start) = equal_run_start {
                 let run_seconds = (previous_time - parsed[run_start].0).num_seconds() as f64;
                 if run_seconds > threshold_seconds {
-                    // Rule 3: a long flat run is dropped.
+                    // Rule 3: a long flat run is dropped, but the drop that
+                    // ends it is a real interval and must not disappear with
+                    // the idle stretch.
                     if parsed[run_start].0 > segment_start_time {
                         intervals.push((
                             segment_start_value,
@@ -241,6 +329,7 @@ pub fn consumption_rate_from_records(
                             parsed[run_start].0,
                         ));
                     }
+                    intervals.push((previous_value, previous_time, current_value, current_time));
                     segment_start_value = current_value;
                     segment_start_time = current_time;
                     previous_value = current_value;
@@ -395,21 +484,23 @@ pub fn availability_percent(spans: &[StatusSpan]) -> Option<f64> {
 /// quota is used or not, and the pace is what has to be weighed against it.
 pub fn window_rate(points: &[SubscriptionPoint], reset_in_sec: i64) -> Option<WindowRate> {
     let latest = points.last()?;
+    // A reset is a drop of more than one percentage point; smaller jitter is
+    // not a new cycle.
     let start = points
         .windows(2)
-        .rposition(|pair| pair[1].percent() < pair[0].percent())
+        .rposition(|pair| pair[0].percent() - pair[1].percent() > 1.0)
         .map_or(0, |index| index + 1);
     let first = points.get(start)?;
     if first.timestamp == latest.timestamp {
         return None;
     }
 
-    let hours = (parse_timestamp(&latest.timestamp)? - parse_timestamp(&first.timestamp)?)
-        .num_seconds() as f64
-        / 3600.0;
-    if hours <= 0.0 {
+    let seconds = (parse_timestamp(&latest.timestamp)? - parse_timestamp(&first.timestamp)?)
+        .num_seconds() as f64;
+    if seconds < 300.0 {
         return None;
     }
+    let hours = seconds / 3600.0;
 
     let pace = (latest.percent() - first.percent()) / hours;
     if pace <= 0.0 {
@@ -430,28 +521,49 @@ fn parse_timestamp(text: &str) -> Option<NaiveDateTime> {
 }
 /// Collapses subscription readings into per-day consumption.
 ///
-/// The last reading of each day stands for that day, and the difference to the
-/// previous day is what that day burned. A drop means the allowance was renewed,
-/// so the day is skipped rather than recorded as negative usage.
+/// Each day's readings are summed as positive increases relative to the
+/// previous reading (which may be the last reading of the previous day). A
+/// drop is a renewal and never subtracts; the increases after it in the same
+/// day still count. Summing within the day — rather than subtracting daily
+/// snapshots — is what keeps a renewal day from hiding its own consumption.
 pub fn daily_usage(points: &[SubscriptionPoint]) -> Vec<DailyUsage> {
-    let mut last_reading: BTreeMap<String, f64> = BTreeMap::new();
-    for point in points {
-        // Timestamps are `YYYY-MM-DD HH:MM:SS`; the date is the first ten bytes.
-        if let Some(date) = point.timestamp.get(..10) {
-            last_reading.insert(date.to_owned(), point.used);
-        }
-    }
-
-    let mut usage = Vec::new();
+    let mut usage: Vec<DailyUsage> = Vec::new();
+    let mut current_date: Option<String> = None;
+    let mut day_used = 0.0;
     let mut previous: Option<f64> = None;
-    for (date, used) in last_reading {
+
+    for point in points {
+        let Some(date) = point.timestamp.get(..10) else {
+            continue;
+        };
+        if current_date.as_deref() != Some(date) {
+            if let Some(previous_date) = current_date.take() {
+                if day_used > 0.0 {
+                    usage.push(DailyUsage {
+                        date: previous_date,
+                        used: day_used,
+                    });
+                }
+            }
+            current_date = Some(date.to_owned());
+            day_used = 0.0;
+        }
         if let Some(previous) = previous {
-            let delta = used - previous;
-            if delta >= 0.0 {
-                usage.push(DailyUsage { date, used: delta });
+            let rise = point.used - previous;
+            if rise > 0.0 {
+                day_used += rise;
             }
         }
-        previous = Some(used);
+        previous = Some(point.used);
+    }
+
+    if let Some(date) = current_date {
+        if day_used > 0.0 {
+            usage.push(DailyUsage {
+                date,
+                used: day_used,
+            });
+        }
     }
     usage
 }
@@ -518,10 +630,11 @@ fn date_in_month(year: i32, month: u32, day: u32) -> Option<NaiveDate> {
 
 /// Renders records as CSV, matching the column order the old CLI exported.
 pub fn history_csv(records: &[HistoryRecord]) -> String {
-    let mut lines = vec!["timestamp,currency,total,topped,granted,service_status".to_owned()];
+    let mut output = String::with_capacity(records.len().saturating_mul(48) + 64);
+    output.push_str("timestamp,currency,total,topped,granted,service_status\n");
     for record in records {
-        lines.push(format!(
-            "{},{},{},{},{},{}",
+        output.push_str(&format!(
+            "{},{},{},{},{},{}\n",
             csv_escape(&record.timestamp),
             csv_escape(&record.currency),
             format_amount(record.total),
@@ -530,11 +643,11 @@ pub fn history_csv(records: &[HistoryRecord]) -> String {
             csv_escape(&record.service_status)
         ));
     }
-    lines.join("\n") + "\n"
+    output
 }
 
 fn csv_escape(value: &str) -> String {
-    if value.contains([',', '"', '\n']) {
+    if value.contains(',') || value.contains('"') || value.contains('\n') || value.contains('\r') {
         format!("\"{}\"", value.replace('"', "\"\""))
     } else {
         value.to_owned()
@@ -693,6 +806,68 @@ mod tests {
         assert!(rate.hourly_rate > 0.0);
     }
 
+    /// Two accounts of the same platform keep separate histories: the rate
+    /// query filters by account id, not by platform, so neither sees the
+    /// other's readings and an empty account finds nothing.
+    #[test]
+    fn consumption_rate_keeps_same_platform_accounts_apart() {
+        crate::test_support::state_in_a_scratch_directory();
+        let _db = crate::test_support::database_in_turn();
+
+        let first_timestamp = time::format_local(Local::now() - ChronoDuration::hours(2));
+        let second_timestamp = time::format_local(Local::now() - ChronoDuration::hours(1));
+        let account_a = "history-rate-test-a";
+        let account_b = "history-rate-test-b";
+        let account_empty = "history-rate-test-empty";
+
+        let conn = storage::open_db().expect("the database opens");
+        for (account_id, start, end) in [(account_a, 100.0, 90.0), (account_b, 500.0, 400.0)] {
+            for (timestamp, total) in [
+                (first_timestamp.as_str(), start),
+                (second_timestamp.as_str(), end),
+            ] {
+                conn.execute(
+                    "INSERT INTO balance_history
+                        (account_id, platform, timestamp, currency, total, topped, granted, service_status)
+                     VALUES (?1, ?2, ?3, 'CNY', ?4, ?4, 0.0, 'none')",
+                    rusqlite::params![account_id, "deepseek", timestamp, total],
+                )
+                .expect("a reading is stored");
+            }
+        }
+        drop(conn);
+
+        let rate_a = consumption_rate(account_a, 7 * 24, 60)
+            .expect("the query works")
+            .expect("account a has a rate");
+        let rate_b = consumption_rate(account_b, 7 * 24, 60)
+            .expect("the query works")
+            .expect("account b has a rate");
+        assert!(
+            (rate_a.hourly_rate - 10.0).abs() < 0.5,
+            "account a burns about 10/hour, got {}",
+            rate_a.hourly_rate
+        );
+        assert!(
+            (rate_b.hourly_rate - 100.0).abs() < 0.5,
+            "account b burns about 100/hour, got {}",
+            rate_b.hourly_rate
+        );
+        assert!(
+            consumption_rate(account_empty, 7 * 24, 60)
+                .expect("the query works")
+                .is_none(),
+            "an empty account must not inherit another account's readings"
+        );
+
+        let conn = storage::open_db().expect("the database opens");
+        conn.execute(
+            "DELETE FROM balance_history WHERE account_id IN (?1, ?2)",
+            rusqlite::params![account_a, account_b],
+        )
+        .expect("the test readings are removed");
+    }
+
     fn point(timestamp: &str, used: f64) -> SubscriptionPoint {
         SubscriptionPoint {
             timestamp: timestamp.to_owned(),
@@ -710,13 +885,15 @@ mod tests {
             point("2026-01-03 09:00:00", 20.0),
         ];
         let usage = daily_usage(&points);
-        // The first day has nothing to compare against; the rest count their
-        // increase over the previous day's last reading.
-        assert_eq!(usage.len(), 2);
-        assert_eq!(usage[0].date, "2026-01-02");
-        assert_eq!(usage[0].used, 3.0);
-        assert_eq!(usage[1].date, "2026-01-03");
-        assert_eq!(usage[1].used, 5.0);
+        // The first day has an intraday rise to compare; each later day sums
+        // its own readings against the previous reading.
+        assert_eq!(usage.len(), 3);
+        assert_eq!(usage[0].date, "2026-01-01");
+        assert_eq!(usage[0].used, 2.0);
+        assert_eq!(usage[1].date, "2026-01-02");
+        assert_eq!(usage[1].used, 3.0);
+        assert_eq!(usage[2].date, "2026-01-03");
+        assert_eq!(usage[2].used, 5.0);
     }
 
     #[test]

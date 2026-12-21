@@ -95,6 +95,8 @@ struct App {
     settings: views::settings::State,
     /// Platforms that hold a key, independent of what the last poll returned.
     configured: std::collections::BTreeSet<String>,
+    /// Accounts that hold a key, independent of what the last poll returned.
+    stored_accounts: std::collections::BTreeSet<String>,
     /// The tray icon and the commands picked in its menu.
     tray: crate::tray::Tray,
     /// The commands picked in the tray menu.
@@ -196,6 +198,7 @@ impl App {
         };
 
         let configured = configured_platforms(&config);
+        let stored_accounts = stored_accounts(&config);
         let mut settings = views::settings::State::new(config.clone(), configured.clone());
         if let Err(error) = &start_up {
             settings.notice = Some(format!(
@@ -257,6 +260,7 @@ impl App {
             subscriptions: views::subscriptions::State::new(billing_day),
             settings,
             configured,
+            stored_accounts,
             tray,
             commands,
             requests,
@@ -305,7 +309,17 @@ impl App {
     /// Returns false when a write fails, with the reason in the notice.
     fn store_keys(&mut self) -> bool {
         let mut failure = None;
+        let draft_ids: std::collections::BTreeSet<String> = self
+            .settings
+            .draft
+            .accounts
+            .iter()
+            .map(|account| account.id.clone())
+            .collect();
         for (platform, value) in &self.settings.keys {
+            if !draft_ids.contains(platform) {
+                continue;
+            }
             match storage::classify_key_input(value) {
                 storage::KeyInput::Keep => continue,
                 storage::KeyInput::Clear => {
@@ -379,14 +393,33 @@ impl App {
         }
 
         self.settings.configured = configured_platforms(&self.config);
+        self.settings.refresh_stored();
         self.configured = self.settings.configured.clone();
-        self.settings.reset(self.config.clone());
+        self.stored_accounts = stored_accounts(&self.config);
+        self.settings.keys.clear();
+        self.settings.codearts_keys.clear();
+        self.settings.pending_clear = false;
+        self.settings.pending_clear_save = false;
 
         let lang = self.config.ui_language.clone();
         self.settings.notice = Some(tr(&lang, "og_credentials_saved").to_owned());
+        self.settle_page_after_account_change();
         self.subscriptions.reload(&self.config.accounts);
         self.reload_history();
         self.monitor.refresh();
+    }
+
+    /// A page whose platform lost its last account would draw nothing.
+    fn settle_page_after_account_change(&mut self) {
+        if let Page::Balance(platform) = &self.page {
+            if !self.configured.contains(platform) {
+                self.page = if self.configured.is_empty() {
+                    Page::Settings
+                } else {
+                    Page::Overview
+                };
+            }
+        }
     }
 
     /// Deletes the secrets of accounts that are no longer in the list.
@@ -423,6 +456,7 @@ impl App {
         self.config = draft;
         self.configured = configured_platforms(&self.config);
         self.settings.configured = self.configured.clone();
+        self.stored_accounts = stored_accounts(&self.config);
         if auto_start_changed {
             self.apply_auto_start();
         }
@@ -432,17 +466,7 @@ impl App {
             self.tray.set_language(&lang);
         }
         // A page whose platform lost its last account would draw nothing.
-        if let Page::Balance(platform) = &self.page {
-            if !self.configured.contains(platform) {
-                self.page = Page::Balance(
-                    self.config
-                        .accounts
-                        .first()
-                        .map(|account| account.platform.clone())
-                        .unwrap_or_else(|| dsmon_core::storage::KEY_DEEPSEEK.to_owned()),
-                );
-            }
-        }
+        self.settle_page_after_account_change();
         self.settings.reset(self.config.clone());
         self.settings.notice = Some(tr(&lang, "og_credentials_saved").to_owned());
         self.subscriptions.reload(&self.config.accounts);
@@ -494,6 +518,7 @@ impl App {
     /// file and closes itself.
     fn toggle_widget(&mut self) {
         self.config.widget_enabled = !self.config.widget_enabled;
+        self.settings.draft.widget_enabled = self.config.widget_enabled;
         if let Err(error) = self.config.save() {
             let _ = storage::log_line(&format!("The configuration could not be written: {error}"));
         }
@@ -532,6 +557,7 @@ impl App {
         let stored = AppConfig::load().widget_enabled;
         if stored != self.config.widget_enabled {
             self.config.widget_enabled = stored;
+            self.settings.draft.widget_enabled = stored;
             self.tray.set_widget(stored);
         }
     }
@@ -542,6 +568,7 @@ impl App {
         let mode = theme::toggled(ctx.theme());
         theme::set_mode(ctx, mode);
         self.config.ui_theme = theme::mode_to_config(mode).to_owned();
+        self.settings.draft.ui_theme = self.config.ui_theme.clone();
         let _ = self.config.save();
     }
 
@@ -599,16 +626,15 @@ impl App {
     /// which is what actually brings its size down.
     fn clear_old_data(&mut self) {
         let lang = self.config.ui_language.clone();
-        self.settings.notice = Some(
-            match storage::clear_older_than(self.config.retention_days) {
-                Ok(cleared) => crate::i18n::cleared_notice(
-                    &lang,
-                    cleared.balance_rows + cleared.subscription_rows,
-                    &storage::format_size(cleared.reclaimed),
-                ),
-                Err(error) => error,
-            },
-        );
+        let days = self.settings.draft.retention_days;
+        self.settings.notice = Some(match storage::clear_older_than(days) {
+            Ok(cleared) => crate::i18n::cleared_notice(
+                &lang,
+                cleared.balance_rows + cleared.subscription_rows,
+                &storage::format_size(cleared.reclaimed),
+            ),
+            Err(error) => error,
+        });
 
         self.reload_history();
         self.subscriptions.reload(&self.config.accounts);
@@ -644,12 +670,14 @@ impl App {
         // Show what arrived straight away. The imported keys are still named
         // after their platforms, which is exactly what the first account of
         // each platform uses as its id.
-        if dsmon_core::accounts::ensure(&mut self.config) {
+        if dsmon_core::accounts::sync_imported(&mut self.config) {
             let _ = self.config.save();
         }
         self.configured = configured_platforms(&self.config);
+        self.stored_accounts = stored_accounts(&self.config);
         self.settings.configured = self.configured.clone();
         self.settings.draft.accounts = self.config.accounts.clone();
+        self.settings.refresh_stored();
 
         self.reload_history();
         self.subscriptions.reload(&self.config.accounts);
@@ -659,7 +687,8 @@ impl App {
     /// Copies the database, key and configuration into a backup folder.
     fn backup_now(&mut self) {
         let lang = self.config.ui_language.clone();
-        self.settings.notice = Some(match storage::backup_now(&backup_parent(&self.config)) {
+        let parent = backup_parent(&self.settings.draft.export_path);
+        self.settings.notice = Some(match storage::backup_now(&parent) {
             Ok(path) => format!("{} {}", tr(&lang, "backup_done"), path.display()),
             Err(error) => error,
         });
@@ -676,7 +705,7 @@ impl App {
 
     /// Writes the visible records to a CSV file.
     fn export_history(&mut self) {
-        let path = export_target(&self.config);
+        let path = export_target(&self.settings.draft.export_path);
         let csv = views::history::export(&self.history.records);
         let lang = self.config.ui_language.clone();
 
@@ -844,13 +873,17 @@ impl eframe::App for App {
                                 &view,
                                 &snapshot,
                                 &self.config,
-                                &self.configured,
+                                &self.stored_accounts,
                             ) {
                                 match action {
                                     views::overview::Action::Open { platform, account } => {
                                         self.history.account = account;
                                         self.page = Page::Balance(platform);
                                         self.reload_history();
+                                    }
+                                    views::overview::Action::OpenSubscriptions => {
+                                        self.page = Page::Subscriptions;
+                                        self.subscriptions.reload(&self.config.accounts);
                                     }
                                 }
                             }
@@ -864,6 +897,7 @@ impl eframe::App for App {
                             &mut self.history,
                             platform,
                             &self.config.accounts,
+                            &self.stored_accounts,
                             &self.config,
                         ) {
                             match action {
@@ -881,12 +915,21 @@ impl eframe::App for App {
                                 &snapshot,
                                 &mut self.subscriptions,
                                 &self.config.accounts,
-                                &self.configured,
+                                &self.stored_accounts,
                             ) {
                                 match action {
                                     views::subscriptions::Action::BillingDay(account, day) => {
                                         if let Some(entry) = self
                                             .config
+                                            .accounts
+                                            .iter_mut()
+                                            .find(|entry| entry.id == account)
+                                        {
+                                            entry.billing_day = Some(day);
+                                        }
+                                        if let Some(entry) = self
+                                            .settings
+                                            .draft
                                             .accounts
                                             .iter_mut()
                                             .find(|entry| entry.id == account)
@@ -913,11 +956,19 @@ impl eframe::App for App {
                                 &snapshot,
                             ) {
                                 match action {
-                                    views::settings::Action::Save => self.save_settings(ui.ctx()),
+                                    views::settings::Action::Save => {
+                                        if self.settings.has_clear_request() {
+                                            self.settings.pending_clear = true;
+                                            self.settings.pending_clear_save = true;
+                                        } else {
+                                            self.save_settings(ui.ctx());
+                                        }
+                                    }
                                     views::settings::Action::SaveKeys => {
                                         // Clearing a key waits for a second click.
                                         if self.settings.has_clear_request() {
                                             self.settings.pending_clear = true;
+                                            self.settings.pending_clear_save = false;
                                         } else {
                                             self.save_keys();
                                         }
@@ -948,11 +999,18 @@ impl eframe::App for App {
                                     }
                                     views::settings::Action::ClearOldData => self.clear_old_data(),
                                     views::settings::Action::ConfirmClear => {
+                                        let save_all = self.settings.pending_clear_save;
                                         self.settings.pending_clear = false;
-                                        self.save_keys();
+                                        self.settings.pending_clear_save = false;
+                                        if save_all {
+                                            self.save_settings(ui.ctx());
+                                        } else {
+                                            self.save_keys();
+                                        }
                                     }
                                     views::settings::Action::Cancel => {
-                                        self.settings.reset(self.config.clone())
+                                        self.settings.reset(self.config.clone());
+                                        apply_theme(ui.ctx(), &self.config);
                                     }
                                     views::settings::Action::OpenReleases => {
                                         open_url(views::settings::RELEASES_URL)
@@ -1002,6 +1060,16 @@ fn nav_item(ui: &mut egui::Ui, palette: &Palette, label: &str, selected: bool) -
     response
 }
 
+/// Accounts that hold a key, by id.
+fn stored_accounts(config: &AppConfig) -> std::collections::BTreeSet<String> {
+    config
+        .accounts
+        .iter()
+        .filter(|account| matches!(storage::read_secret(&account.id), Ok(Some(_))))
+        .map(|account| account.id.clone())
+        .collect()
+}
+
 /// Platforms with at least one account that holds a key.
 fn configured_platforms(config: &AppConfig) -> std::collections::BTreeSet<String> {
     config
@@ -1020,12 +1088,16 @@ fn configured_platforms(config: &AppConfig) -> std::collections::BTreeSet<String
 /// that: the larger frame is refused without a word and the window comes up
 /// without an icon, which is how this was found.
 fn window_icon() -> Option<egui::IconData> {
-    let icon = dsmon_core::icon::app_icon(128)?;
-    Some(egui::IconData {
-        rgba: icon.rgba,
-        width: icon.width,
-        height: icon.height,
+    static ICON: std::sync::OnceLock<Option<egui::IconData>> = std::sync::OnceLock::new();
+    ICON.get_or_init(|| {
+        let icon = dsmon_core::icon::app_icon(128)?;
+        Some(egui::IconData {
+            rgba: icon.rgba,
+            width: icon.width,
+            height: icon.height,
+        })
     })
+    .clone()
 }
 
 /// The tray icon's colour scheme, taken from the configuration.
@@ -1047,25 +1119,37 @@ fn apply_theme(ctx: &egui::Context, config: &AppConfig) {
 }
 
 /// Where an export lands: the configured directory, or the home directory.
-fn export_target(config: &AppConfig) -> PathBuf {
+fn export_target(configured: &str) -> PathBuf {
     let name = format!(
         "deepseek-balance-history-{}.csv",
         chrono::Local::now().format("%Y%m%d")
     );
-    let configured = config.export_path.trim();
+    let configured = configured.trim();
     if configured.is_empty() {
         home_dir().join(name)
     } else {
-        PathBuf::from(configured).join(name)
+        expand_home(configured).join(name)
     }
 }
 
-fn backup_parent(config: &AppConfig) -> PathBuf {
-    let configured = config.export_path.trim();
+fn backup_parent(configured: &str) -> PathBuf {
+    let configured = configured.trim();
     if configured.is_empty() {
         home_dir()
     } else {
-        PathBuf::from(configured)
+        expand_home(configured)
+    }
+}
+
+/// Expands a leading `~` the way a file manager does, so the field can hold a
+/// short path that still works from any process.
+fn expand_home(path: &str) -> PathBuf {
+    if path == "~" {
+        home_dir()
+    } else if let Some(rest) = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
+        home_dir().join(rest)
+    } else {
+        PathBuf::from(path)
     }
 }
 
@@ -1132,7 +1216,9 @@ fn starts_minimized() -> bool {
 /// `DSMON_NATIVE_WAYLAND=1` asks for that on purpose.
 #[cfg(target_os = "linux")]
 pub(crate) fn prefer_x11() {
-    if std::env::var_os("DSMON_NATIVE_WAYLAND").is_some() {
+    if std::env::var("DSMON_NATIVE_WAYLAND")
+        .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+    {
         return;
     }
     if std::env::var_os("DISPLAY").is_none() {
@@ -1154,7 +1240,33 @@ fn open_url(url: &str) {
     let _ = std::process::Command::new("xdg-open").arg(url).spawn();
 
     #[cfg(windows)]
-    let _ = std::process::Command::new("cmd")
-        .args(["/C", "start", "", url])
-        .spawn();
+    {
+        // `cmd /C start` flashes a console window and would happily interpret
+        // a URL as a command; the shell API opens the default browser and is
+        // restricted here to https links.
+        if !url.starts_with("https://") {
+            let _ =
+                dsmon_core::storage::log_line(&format!("Refusing to open a non-https link: {url}"));
+            return;
+        }
+        use std::os::windows::ffi::OsStrExt;
+        let wide = |text: &str| -> Vec<u16> {
+            std::ffi::OsStr::new(text)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect()
+        };
+        let operation = wide("open");
+        let file = wide(url);
+        unsafe {
+            windows_sys::Win32::UI::Shell::ShellExecuteW(
+                std::ptr::null_mut(),
+                operation.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+            );
+        }
+    }
 }

@@ -21,6 +21,39 @@ pub fn ensure(config: &mut AppConfig) -> bool {
     })
 }
 
+/// Adds an account for every platform an import brought in without one.
+///
+/// [`ensure`] only fills a completely empty list (the 1.x migration case), so
+/// an import into a configuration that already had accounts would otherwise
+/// leave an imported key invisible. This adds only platforms that have a
+/// secret but no account yet, and never duplicates an existing platform.
+pub fn sync_imported(config: &mut AppConfig) -> bool {
+    let mut changed = false;
+    for meta in catalog::implemented() {
+        if config
+            .accounts
+            .iter()
+            .any(|account| account.platform == meta.key)
+        {
+            continue;
+        }
+        if matches!(storage::read_secret(meta.key), Ok(Some(_))) {
+            config.accounts.push(AccountConfig {
+                id: meta.key.to_owned(),
+                platform: meta.key.to_owned(),
+                name: meta.display_name.to_owned(),
+                billing_day: None,
+                show_in_widget: true,
+                alert_enabled: true,
+                alert_threshold: 0.0,
+                monthly_budget: 0.0,
+            });
+            changed = true;
+        }
+    }
+    changed | ensure(config)
+}
+
 /// The part of [`ensure`] that does not touch the database, so its rules can be
 /// tested without sharing one.
 fn ensure_with(config: &mut AppConfig, holds: impl Fn(&str) -> bool) -> bool {
@@ -142,7 +175,7 @@ pub fn new_id(config: &AppConfig) -> String {
 }
 
 fn random_id() -> String {
-    use ring::rand::{SecureRandom, SystemRandom};
+    use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 
     let mut bytes = [0u8; 4];
     let _ = SystemRandom::new().fill(&mut bytes);

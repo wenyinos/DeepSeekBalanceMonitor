@@ -5,10 +5,37 @@
 //! that separation is the point: this build used to share their directory, where
 //! its `config.json` and log were written over theirs and theirs over its.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+#[cfg(test)]
+use std::sync::OnceLock;
 
 /// Directory this build keeps its files under.
 const APP_DIR: &str = "dsmon2";
+
+/// Redirects every path function to one scratch root during tests.
+#[cfg(test)]
+pub static TEST_ROOT: OnceLock<PathBuf> = OnceLock::new();
+
+/// Sets the scratch root every path function should answer from.
+///
+/// Returns whether this call installed the root. The first caller wins, which
+/// keeps all tests in one process looking at the same directory without
+/// mutating the environment while other threads read it.
+#[cfg(test)]
+pub fn set_test_root(root: PathBuf) -> bool {
+    TEST_ROOT.set(root).is_ok()
+}
+
+#[cfg(test)]
+fn test_root() -> Option<PathBuf> {
+    TEST_ROOT.get().cloned()
+}
+
+#[cfg(not(test))]
+fn test_root() -> Option<PathBuf> {
+    None
+}
 
 /// Directory the earlier builds use, for finding their data — and for moving
 /// this build's files out of it, once.
@@ -21,27 +48,35 @@ const EARLIER_DIR: &str = "DeepSeek Balance Monitor";
 
 #[cfg(windows)]
 fn base_dir(env_var: &str, _fallback: &str) -> PathBuf {
-    std::env::var_os(env_var)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
+    match std::env::var_os(env_var) {
+        Some(value) if !value.is_empty() => PathBuf::from(value),
+        _ => PathBuf::from("."),
+    }
 }
 
 #[cfg(unix)]
 fn base_dir(env_var: &str, fallback: &str) -> PathBuf {
     if let Some(value) = std::env::var_os(env_var) {
         if !value.is_empty() {
-            return PathBuf::from(value);
+            let path = PathBuf::from(value);
+            if path.is_absolute() {
+                return path;
+            }
         }
     }
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default();
+    let home = match std::env::var_os("HOME") {
+        Some(value) if !value.is_empty() => PathBuf::from(value),
+        _ => PathBuf::from("."),
+    };
     home.join(fallback)
 }
 
 /// Configuration directory: `%APPDATA%\dsmon2` on Windows,
 /// `$XDG_CONFIG_HOME/dsmon2` on Linux.
 pub fn config_dir() -> PathBuf {
+    if let Some(root) = test_root() {
+        return root.join("config").join(APP_DIR);
+    }
     #[cfg(windows)]
     {
         base_dir("APPDATA", "").join(APP_DIR)
@@ -57,6 +92,17 @@ pub fn config_dir() -> PathBuf {
 /// Windows keeps everything in the configuration directory; Linux follows the
 /// XDG split and uses `$XDG_STATE_HOME/dsmon2`.
 pub fn state_dir() -> PathBuf {
+    if let Some(root) = test_root() {
+        #[cfg(windows)]
+        {
+            let _ = root;
+            return config_dir();
+        }
+        #[cfg(unix)]
+        {
+            return root.join("state").join(APP_DIR);
+        }
+    }
     #[cfg(windows)]
     {
         config_dir()
@@ -72,6 +118,9 @@ pub fn state_dir() -> PathBuf {
 /// Nothing is written here; it is where this build's own files may still be
 /// sitting, waiting to be moved to [`config_dir`].
 pub fn earlier_config_dir() -> PathBuf {
+    if let Some(root) = test_root() {
+        return root.join("config").join(EARLIER_DIR);
+    }
     #[cfg(windows)]
     {
         base_dir("APPDATA", "").join(EARLIER_DIR)
@@ -84,6 +133,16 @@ pub fn earlier_config_dir() -> PathBuf {
 
 /// The directory the earlier builds keep their state in.
 pub fn earlier_state_dir() -> PathBuf {
+    if let Some(root) = test_root() {
+        #[cfg(windows)]
+        {
+            return earlier_config_dir();
+        }
+        #[cfg(unix)]
+        {
+            return root.join("state").join(EARLIER_DIR);
+        }
+    }
     #[cfg(windows)]
     {
         earlier_config_dir()
@@ -103,6 +162,12 @@ pub fn earlier_state_dir() -> PathBuf {
 /// program gets an entry of its own: the application and the widget start with
 /// the session independently of one another.
 pub fn autostart_file(name: &str) -> PathBuf {
+    if let Some(root) = test_root() {
+        return root
+            .join("config")
+            .join("autostart")
+            .join(format!("{name}.desktop"));
+    }
     base_dir("XDG_CONFIG_HOME", ".config")
         .join("autostart")
         .join(format!("{name}.desktop"))
@@ -138,8 +203,53 @@ pub fn secret_key_file() -> PathBuf {
 }
 
 /// Creates a directory (and its parents) if it does not exist yet.
-pub fn ensure_dir(path: &std::path::Path) -> std::io::Result<()> {
+///
+/// The configuration and state directories hold secrets, so on Unix they are
+/// kept owner-only. An existing directory is tightened when it is looser than
+/// that; a permission change that fails is not fatal.
+pub fn ensure_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        if path == config_dir().as_path() || path == state_dir().as_path() {
+            return create_private_dir(path);
+        }
+    }
     std::fs::create_dir_all(path)
+}
+
+#[cfg(unix)]
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    match std::fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => {
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let Ok(metadata) = std::fs::metadata(path) else {
+                return Ok(());
+            };
+            if !metadata.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "path exists and is not a directory",
+                ));
+            }
+            let mode = metadata.permissions().mode() & 0o777;
+            let tightened = mode & 0o700;
+            if tightened != mode {
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(tightened));
+            }
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(test)]
@@ -203,5 +313,25 @@ mod tests {
             earlier_state_dir().join("balance_history.db"),
             "the import reads the database where the earlier build keeps it"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_and_state_directories_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        state_in_a_scratch_directory();
+        for directory in [config_dir(), state_dir()] {
+            ensure_dir(&directory).expect("the directory is made");
+            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o755))
+                .expect("the directory can be loosened for the test");
+            ensure_dir(&directory).expect("the existing directory is tightened");
+            let mode = std::fs::metadata(&directory)
+                .expect("the directory exists")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700, "{directory:?} should be owner-only");
+        }
     }
 }

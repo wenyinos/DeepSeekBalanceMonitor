@@ -14,7 +14,7 @@
 # binaries in one directory, which is all this script has to see:
 #
 #   cargo build --release -p dsmon-ui --bin dsmon2 --bin dsmon2-widget
-#   packaging/build-packages.sh 2.1.4 amd64 target/release/dsmon2 dist
+#   packaging/build-packages.sh 2.4.5 amd64 target/release/dsmon2 dist
 #
 # Needs `dpkg-deb` for the Debian package, `rpmbuild` for the RPM, and
 # ImageMagick to turn the application icon into the PNG sizes a desktop wants;
@@ -38,11 +38,15 @@ case "$architecture" in
         ;;
 esac
 
-repository="$(cd "$(dirname "$0")/.." && pwd)"
+case "$0" in
+    */*) script_dir="${0%/*}" ;;
+    *) script_dir="." ;;
+esac
+repository="$(cd "$script_dir/.." && pwd)"
 arch="$deb_arch"
 
 work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
+trap 'rm -rf "$work"' EXIT INT TERM
 mkdir -p "$output"
 
 if command -v magick >/dev/null 2>&1; then
@@ -84,35 +88,43 @@ package_files() {
 }
 
 # --- Debian -----------------------------------------------------------------
-# The X11, Wayland and Vulkan libraries are loaded at runtime rather than
-# linked, so nothing pulls them in on its own. xwayland is a hard requirement:
-# the window opens through it on a Wayland session, which is what lets a close
-# put the window away and the tray bring it back. The widget opens its window
-# the same way, so it asks for the same libraries.
+# glow (OpenGL) is the default renderer, so the OpenGL and EGL loaders are hard
+# requirements on every desktop. Vulkan is only needed for the opt-in
+# `DSMON_RENDERER=wgpu` path, so its loader is a recommendation along with the
+# Mesa drivers. XWayland stays required: it is what lets a Wayland session hide
+# the window to the tray and bring it back.
 #
-# build_deb <name> <root> <depends> <summary> <detail>
+# build_deb <name> <root> <depends> <summary> <detail> [suggests]
 build_deb() {
     # A machine usually has one of the two packaging tools, not both. What is
-    # missing is said out loud and skipped, so the other format is still made.
+    # missing is said out loud and the build fails, so CI cannot silently
+    # publish a release with one package format missing.
     if ! command -v dpkg-deb >/dev/null 2>&1; then
         echo "dpkg-deb is not installed: no .deb for $1" >&2
-        return 0
+        return 1
     fi
 
+    installed_size="$(du -sk "$2" | cut -f1)"
     mkdir -p "$2/DEBIAN"
-    cat > "$2/DEBIAN/control" <<EOF
+    {
+        cat <<EOF
 Package: $1
 Version: $version
 Section: utils
 Priority: optional
 Architecture: $arch
+Installed-Size: $installed_size
 Depends: $3
-Recommends: mesa-vulkan-drivers, $font_recommends_deb
+Recommends: mesa-vulkan-drivers, libvulkan1, $font_recommends_deb
 Maintainer: wenyinos <https://github.com/wenyinos>
 Homepage: https://github.com/wenyinos/DeepSeekBalanceMonitor
 Description: $4
  $5
 EOF
+        if [ -n "${6:-}" ]; then
+            printf 'Suggests: %s\n' "$6"
+        fi
+    } > "$2/DEBIAN/control"
 
     dpkg-deb --root-owner-group --build "$2" "$output/${1}_${version}_${arch}.deb"
 }
@@ -120,11 +132,11 @@ EOF
 # --- RPM --------------------------------------------------------------------
 # The same payload, with the names Fedora and its relatives use.
 #
-# build_rpm <name> <root> <requires> <summary> <detail>
+# build_rpm <name> <root> <requires> <summary> <detail> [suggests]
 build_rpm() {
     if ! command -v rpmbuild >/dev/null 2>&1; then
         echo "rpmbuild is not installed: no .rpm for $1" >&2
-        return 0
+        return 1
     fi
 
     rpm_top="$work/rpm-$1"
@@ -141,7 +153,8 @@ build_rpm() {
     # made from, packed as it stands.
     tar -czf "$rpm_top/SOURCES/payload.tar.gz" -C "$2" usr
 
-    cat > "$rpm_top/SPECS/$1.spec" <<EOF
+    {
+        cat <<EOF
 Name:           $1
 Version:        $version
 Release:        1
@@ -151,7 +164,13 @@ License:        MIT
 URL:            https://github.com/wenyinos/DeepSeekBalanceMonitor
 Requires:       $3
 Recommends:     mesa-vulkan-drivers
+Recommends:     vulkan-loader
 Recommends:     $font_recommends_rpm
+EOF
+        if [ -n "${6:-}" ]; then
+            printf 'Suggests:       %s\n' "$6"
+        fi
+        cat <<EOF
 
 %description
 $5
@@ -169,6 +188,7 @@ $files
 
 %changelog
 EOF
+    } > "$rpm_top/SPECS/$1.spec"
 
     rpmbuild -bb --define "_topdir $rpm_top" --define "_binary_payload w2.xzdio" \
         "$rpm_top/SPECS/$1.spec"
@@ -182,10 +202,11 @@ EOF
 # Korean faces the interface never asks for. Debian has no SC-only Noto package,
 # so it gets the small WenQuanYi and Arphic faces instead; Fedora ships
 # `google-noto-sans-sc-fonts`.
-only_glibc="libc6 (>= 2.36), libx11-6, libxkbcommon0, libwayland-client0, libvulkan1, xwayland"
-only_glibc_rpm="glibc >= 2.36, libX11, libxkbcommon, libwayland-client, vulkan-loader, xorg-x11-server-Xwayland"
+only_glibc="libc6 (>= 2.36), libx11-6, libxkbcommon0, libwayland-client0, libgl1, libegl1, xwayland"
+only_glibc_rpm="glibc >= 2.36, libX11, libxkbcommon, libwayland-client, mesa-libGL, mesa-libEGL, xorg-x11-server-Xwayland"
 font_recommends_deb="fonts-wqy-zenhei | fonts-wqy-microhei | fonts-arphic-uming"
 font_recommends_rpm="(google-noto-sans-sc-fonts or wqy-zenhei-fonts or wqy-microhei-fonts or adobe-source-han-sans-cn-fonts)"
+
 
 # --- The application --------------------------------------------------------
 app="deepseek-balance-monitor"
@@ -217,8 +238,10 @@ if [ -x "$widget_binary" ]; then
         "$widget_root/usr/share/applications/$widget.desktop"
     icons "$widget_root" "$widget"
 
-    build_deb "$widget" "$widget_root" "$only_glibc" "$widget_summary" "$widget_detail"
-    build_rpm "$widget" "$widget_root" "$only_glibc_rpm" "$widget_summary" "$widget_detail"
+    build_deb "$widget" "$widget_root" "$only_glibc" "$widget_summary" "$widget_detail" \
+        "$app (= $version)"
+    build_rpm "$widget" "$widget_root" "$only_glibc_rpm" "$widget_summary" "$widget_detail" \
+        "$app = $version"
 else
     echo "no dsmon2-widget beside $binary: building the application's packages only" >&2
 fi

@@ -155,12 +155,8 @@ fn reading(snapshot: &Snapshot, config: &AppConfig) -> Option<(String, String, S
 
 /// Low balance first, then a degraded service, then a day that is costing a
 /// lot — the order the previous build used.
-fn state_of(snapshot: &Snapshot, config: &AppConfig, account_id: &str, total: f64) -> State {
-    let line = dsmon_core::accounts::find(config, account_id)
-        .filter(|account| account.alert_enabled)
-        .map(|account| low_line(account, config))
-        .unwrap_or(0.0);
-    if (line > 0.0 && total < line) || package_plan_is_low(snapshot, config) {
+fn state_of(snapshot: &Snapshot, config: &AppConfig, _account_id: &str, _total: f64) -> State {
+    if payg_is_low(snapshot, config) || package_plan_is_low(snapshot, config) {
         State::Low
     } else if matches!(
         snapshot.service_status.as_str(),
@@ -172,6 +168,26 @@ fn state_of(snapshot: &Snapshot, config: &AppConfig, account_id: &str, total: f6
     } else {
         State::Ok
     }
+}
+
+/// Whether any enabled pay-as-you-go account is below its line. The icon has
+/// one state for the whole program, so every account has a say.
+fn payg_is_low(snapshot: &Snapshot, config: &AppConfig) -> bool {
+    dsmon_core::accounts::all(config).any(|account| {
+        if !account.alert_enabled
+            || !dsmon_core::catalog::find(&account.platform)
+                .is_some_and(|meta| meta.mode == Mode::Payg)
+        {
+            return false;
+        }
+        let line = low_line(account, config);
+        line > 0.0
+            && snapshot
+                .balances
+                .get(&account.id)
+                .and_then(dsmon_core::model::preferred_balance)
+                .is_some_and(|(_, balance)| balance.total_balance < line)
+    })
 }
 
 /// Whether any configured plan's main window sits below the package line —

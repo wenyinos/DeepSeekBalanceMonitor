@@ -3,9 +3,9 @@
   The MSI installer, built by .github/workflows/windows.yml:
 
     wix build packaging/windows/product.wxs -arch x64 \
-      -d Version=2.1.4 -d ExePath=<absolute path to dsmon2.exe> \
+      -d Version=2.4.5 -d ExePath=<absolute path to dsmon2.exe> \
       -d IconPath=<absolute path to assets/app.ico> \
-      -o deepseek-balance-monitor-2.1.4-windows-x64.msi
+      -o deepseek-balance-monitor-2.4.5-windows-x64.msi
 
   `-arch` takes x86, x64 or arm64; the per-machine scope and Program Files
   directory follow whichever is given.
@@ -38,7 +38,7 @@
 
     <ComponentGroup Id="Application" Directory="INSTALLFOLDER">
       <Component Id="ApplicationFiles" Guid="1b2d3f4a-5c6e-4a8b-9d0e-1f2a3b4c5d6e">
-        <File Id="ApplicationExecutable" Source="$(var.ExePath)" KeyPath="yes" />
+        <File Id="ApplicationExecutable" Name="dsmon2.exe" Source="$(var.ExePath)" KeyPath="yes" />
       </Component>
 
       <!-- The shortcut lives in the user's own menu, so its component keeps a

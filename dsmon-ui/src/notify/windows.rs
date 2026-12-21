@@ -33,9 +33,21 @@ const HIGHEST_ICON_ID: u32 = 8;
 /// is set up.
 static ICON_WINDOW: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
 
+/// The icon number the shell accepted, learned once through
+/// `Shell_NotifyIconGetRect`. Zero means "not learned yet".
+static CACHED_ICON_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 /// Called once, when the tray icon is created.
 pub fn remember_icon(hwnd: HWND) {
+    CACHED_ICON_ID.store(0, Ordering::SeqCst);
     ICON_WINDOW.store(hwnd, Ordering::SeqCst);
+}
+
+/// Forgets the window when the tray icon is dropped, so a later balloon cannot
+/// be aimed at a handle the shell no longer owns.
+pub fn forget_icon() {
+    CACHED_ICON_ID.store(0, Ordering::SeqCst);
+    ICON_WINDOW.store(std::ptr::null_mut(), Ordering::SeqCst);
 }
 
 /// Raises the balloon.
@@ -86,7 +98,20 @@ pub fn send(message: &Message) -> Result<(), String> {
 /// `Shell_NotifyIconGetRect` answers with a rectangle only for an icon the
 /// shell really has, which makes it the one way to ask what number that is.
 fn icon_number(hwnd: HWND) -> Option<u32> {
-    (1..=HIGHEST_ICON_ID).find(|number| {
+    let cached = CACHED_ICON_ID.load(Ordering::SeqCst);
+    if cached != 0 {
+        let identifier = NOTIFYICONIDENTIFIER {
+            cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
+            hWnd: hwnd,
+            uID: cached,
+            ..Default::default()
+        };
+        let mut rect = RECT::default();
+        if unsafe { Shell_NotifyIconGetRect(&identifier, &mut rect) == S_OK } {
+            return Some(cached);
+        }
+    }
+    let found = (1..=HIGHEST_ICON_ID).find(|number| {
         let identifier = NOTIFYICONIDENTIFIER {
             cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
             hWnd: hwnd,
@@ -95,16 +120,27 @@ fn icon_number(hwnd: HWND) -> Option<u32> {
         };
         let mut rect = RECT::default();
         unsafe { Shell_NotifyIconGetRect(&identifier, &mut rect) == S_OK }
-    })
+    })?;
+    CACHED_ICON_ID.store(found, Ordering::SeqCst);
+    Some(found)
 }
 
 /// Copies `text` into a fixed-size wide buffer, cutting it to fit when the
-/// shell's limit is smaller than the message.
+/// shell's limit is smaller than the message. The cut is on a character
+/// boundary, so a surrogate pair never becomes half of an emoji.
 fn write_wide(buffer: &mut [u16], text: &str) {
-    let encoded: Vec<u16> = text.encode_utf16().collect();
     let room = buffer.len().saturating_sub(1);
-    let take = encoded.len().min(room);
-    buffer[..take].copy_from_slice(&encoded[..take]);
+    let mut encoded: Vec<u16> = Vec::new();
+    for character in text.chars() {
+        let mut units = [0u16; 2];
+        let units = character.encode_utf16(&mut units);
+        if encoded.len() + units.len() > room {
+            break;
+        }
+        encoded.extend_from_slice(units);
+    }
+    let take = encoded.len();
+    buffer[..take].copy_from_slice(&encoded);
     buffer[take] = 0;
 }
 

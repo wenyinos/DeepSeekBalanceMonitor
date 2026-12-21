@@ -13,13 +13,15 @@ serde_json.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
 rusqlite.workspace = true
-ring.workspace = true
+aws-lc-rs.workspace = true
 image.workspace = true
 ab_glyph.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { workspace = true, features = [
     "Win32_Foundation",
-    "Win32_Security",
     "Win32_System_Registry",
 ] }
+
+[lints]
+workspace = true

@@ -14,7 +14,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use super::http_client;
+use super::{http_client, read_limited_text, HTML_BODY_LIMIT};
 
 const STATUS_URLS: [&str; 2] = [
     "https://status.deepseek.com/",
@@ -61,7 +61,8 @@ fn fetch_worst(http_proxy: &str) -> Result<String, String> {
             .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
             .send()
             .and_then(|response| response.error_for_status())
-            .and_then(|response| response.text());
+            .map_err(|error| error.to_string())
+            .and_then(|response| read_limited_text(response, HTML_BODY_LIMIT));
         match fetched {
             Ok(html) => match parse_status_page(&html) {
                 Some(status) => return Ok(status),
@@ -142,26 +143,64 @@ fn decode_rsc_payload(html: &str) -> String {
     let mut rest = html;
     while let Some(start) = rest.find(MARKER) {
         rest = &rest[start + MARKER.len()..];
-        let Some(quote) = rest.find('"') else {
-            break;
-        };
-        let after = &rest[quote..];
-        let bytes = after.as_bytes();
-        let mut end = 1;
-        while end < bytes.len() {
-            match bytes[end] {
-                b'\\' => end += 2,
-                b'"' => break,
-                _ => end += 1,
+
+        // Walk to the `]` that closes this push's argument array, skipping
+        // strings (and escaped quotes) so a bracket in the payload cannot end
+        // it early and the scan cannot spill into the next push tag.
+        let bytes = rest.as_bytes();
+        let mut depth = 1usize;
+        let mut in_string = false;
+        let mut escaped = false;
+        let mut array_end = None;
+        for (index, &byte) in bytes.iter().enumerate() {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if byte == b'\\' {
+                    escaped = true;
+                } else if byte == b'"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            match byte {
+                b'"' => in_string = true,
+                b'[' => depth += 1,
+                b']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        array_end = Some(index);
+                        break;
+                    }
+                }
+                _ => {}
             }
         }
-        if end >= bytes.len() {
+        let Some(array_end) = array_end else {
             break;
+        };
+        let args = &rest[..array_end];
+
+        // Decode the chunk's string argument, which is a JSON string literal
+        // with every quote inside it escaped.
+        if let Some(quote) = args.find('"') {
+            let after = &args[quote..];
+            let bytes = after.as_bytes();
+            let mut end = 1;
+            while end < bytes.len() {
+                match bytes[end] {
+                    b'\\' => end += 2,
+                    b'"' => break,
+                    _ => end += 1,
+                }
+            }
+            if end < bytes.len() {
+                if let Ok(decoded) = serde_json::from_str::<String>(&after[..=end]) {
+                    parts.push_str(&decoded);
+                }
+            }
         }
-        if let Ok(decoded) = serde_json::from_str::<String>(&after[..=end]) {
-            parts.push_str(&decoded);
-        }
-        rest = &after[end + 1..];
+        rest = &rest[array_end + 1..];
     }
     if parts.is_empty() {
         html.to_owned()
@@ -425,6 +464,30 @@ mod tests {
             parse_status_page(&page_with("monitoring", "API服务 [beta]", "full_outage")),
             Some("critical".to_owned())
         );
+    }
+
+    #[test]
+    fn decodes_multiple_push_chunks_and_escaped_quotes() {
+        let payload = serde_json::json!({
+            "props": {
+                "title": "status \"quoted\" [beta]",
+                "active_changes": [{
+                    "status": "monitoring",
+                    "affected_components": [{
+                        "name": "DeepSeek V4 Pro API服务(API Service)",
+                        "status": "degraded_performance"
+                    }]
+                }]
+            }
+        })
+        .to_string();
+        let escaped = serde_json::to_string(&payload).expect("an escaped literal");
+        let html = format!(
+            "<script>self.__next_f.push([1,\"{{\\\"noise\\\":\\\"[not json]\\\"}}\"])</script>\
+             <script>self.__next_f.push([1,{escaped}])</script>"
+        );
+
+        assert_eq!(parse_status_page(&html), Some("minor".to_owned()));
     }
 
     #[test]

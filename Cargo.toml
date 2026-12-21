@@ -3,7 +3,7 @@ resolver = "2"
 members = ["dsmon-core", "dsmon-ui"]
 
 [workspace.package]
-version = "2.4.3"
+version = "2.4.5"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/wenyinos/DeepSeekBalanceMonitor"
@@ -20,9 +20,16 @@ reqwest = { version = "0.12", default-features = false, features = [
     "json",
     "rustls-tls-webpki-roots-no-provider",
 ] }
-rustls = { version = "0.23", features = ["prefer-post-quantum"] }
+rustls = { version = "0.23", default-features = false, features = [
+    "aws_lc_rs",
+    "logging",
+    "prefer-post-quantum",
+    "std",
+    "tls12",
+] }
 rusqlite = { version = "0.31", features = ["bundled"] }
-ring = "0.17"
+aws-lc-rs = "1"
+windows-sys = "0.61"
 image = { version = "0.25", default-features = false, features = ["png", "ico"] }
 ab_glyph = "0.2"
 
@@ -39,3 +46,15 @@ egui_plot = "0.37"
 ksni = { version = "0.3", default-features = false }
 zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 tray-icon = "0.25"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"

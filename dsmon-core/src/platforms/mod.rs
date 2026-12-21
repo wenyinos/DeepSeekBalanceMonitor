@@ -11,24 +11,83 @@ pub mod openrouter;
 pub mod status;
 pub mod stepfun;
 
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use reqwest::Proxy;
 
 use crate::config::AppConfig;
 
-/// Builds a blocking HTTP client with the given timeout and optional proxy.
+/// The largest JSON response body this crate reads (1 MiB).
+pub const JSON_BODY_LIMIT: usize = 1024 * 1024;
+
+/// The largest HTML status page body this crate reads (4 MiB).
+pub const HTML_BODY_LIMIT: usize = 4 * 1024 * 1024;
+
+/// How long establishing a connection may take.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+type ClientCache = Mutex<BTreeMap<(String, u64), reqwest::blocking::Client>>;
+
+fn client_cache() -> &'static ClientCache {
+    static CACHE: OnceLock<ClientCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// Builds or reuses a blocking HTTP client with the given timeout and optional
+/// proxy.
+///
+/// A client owns a TLS session store and a connection pool, so one is kept per
+/// `(proxy, timeout)` instead of being rebuilt for every account and poll.
 pub fn http_client(
     timeout: Duration,
     http_proxy: &str,
 ) -> Result<reqwest::blocking::Client, String> {
     install_tls_provider();
-    let mut builder = reqwest::blocking::Client::builder().timeout(timeout);
     let proxy = http_proxy.trim();
-    if !proxy.is_empty() {
-        builder = builder.proxy(Proxy::all(proxy).map_err(|error| error.to_string())?);
+    let key = (proxy.to_owned(), timeout.as_secs());
+    {
+        let cache = client_cache()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(client) = cache.get(&key) {
+            return Ok(client.clone());
+        }
     }
-    builder.build().map_err(|error| error.to_string())
+
+    let mut builder = reqwest::blocking::Client::builder()
+        .timeout(timeout)
+        .connect_timeout(CONNECT_TIMEOUT);
+    if !proxy.is_empty() {
+        builder =
+            builder.proxy(Proxy::all(proxy).map_err(|error| sanitize_message(&error.to_string()))?);
+    }
+    let client = builder
+        .build()
+        .map_err(|error| sanitize_message(&error.to_string()))?;
+
+    let mut cache = client_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    Ok(cache.entry(key).or_insert(client).clone())
+}
+
+/// Reads a response body as UTF-8, refusing one longer than `limit` bytes.
+pub fn read_limited_text(
+    response: reqwest::blocking::Response,
+    limit: usize,
+) -> Result<String, String> {
+    let mut body = Vec::new();
+    let mut limited = response.take(limit.saturating_add(1) as u64);
+    limited
+        .read_to_end(&mut body)
+        .map_err(|error| sanitize_message(&error.to_string()))?;
+    if body.len() > limit {
+        return Err(format!("response body exceeded the {limit}-byte limit"));
+    }
+    String::from_utf8(body).map_err(|_| "response body is not valid UTF-8".to_owned())
 }
 
 /// Installs the TLS provider every client in this crate is built with.
@@ -59,14 +118,282 @@ pub fn effective_proxy(config: &AppConfig) -> &str {
     }
 }
 
-/// Collapses whitespace and caps the length of an upstream error message.
+/// Removes control characters from a value that is about to become an HTTP
+/// header token.
+pub fn clean_header_token(value: &str) -> String {
+    value
+        .trim()
+        .chars()
+        .filter(|character| !character.is_control())
+        .collect()
+}
+
+/// Removes credentials that may have been echoed back in an error message.
+pub fn redact_secrets(text: &str) -> String {
+    let text = redact_named_secrets(text);
+    let text = redact_bearer_tokens(&text);
+    let text = redact_sk_tokens(&text);
+    redact_credentials_in_urls(&text)
+}
+
+/// Collapses whitespace, redacts secrets and caps the length of an upstream
+/// error message.
 pub fn sanitize_message(text: &str) -> String {
-    let cleaned: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let redacted = redact_secrets(text);
+    let cleaned: String = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
     if cleaned.is_empty() {
         "unknown".to_owned()
     } else {
         cleaned.chars().take(120).collect()
     }
+}
+
+fn redact_named_secrets(text: &str) -> String {
+    const KEYS: [&str; 14] = [
+        "authorization",
+        "x-api-key",
+        "access_token",
+        "refresh_token",
+        "auth_token",
+        "secret_key",
+        "api_key",
+        "api-key",
+        "api key",
+        "apikey",
+        "password",
+        "passwd",
+        "token",
+        "secret",
+    ];
+
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0usize;
+    let mut index = 0usize;
+
+    while index < text.len() {
+        let mut matched = false;
+        for key in KEYS {
+            if !lower[index..].starts_with(key) {
+                continue;
+            }
+            if index > 0 && is_identifier_byte(lower.as_bytes()[index - 1]) {
+                continue;
+            }
+            let Some((value_start, value_end)) =
+                secret_value_span(text, &lower, index + key.len(), key)
+            else {
+                continue;
+            };
+            out.push_str(&text[copied..value_start]);
+            out.push_str("[REDACTED]");
+            copied = value_end;
+            index = value_end;
+            matched = true;
+            break;
+        }
+        if matched {
+            continue;
+        }
+        let Some(character) = text[index..].chars().next() else {
+            break;
+        };
+        index += character.len_utf8();
+    }
+
+    out.push_str(&text[copied..]);
+    out
+}
+
+fn secret_value_span(
+    text: &str,
+    lower: &str,
+    mut cursor: usize,
+    key: &str,
+) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    if cursor < bytes.len() && matches!(bytes[cursor], b'"' | b'\'') {
+        cursor += 1;
+    }
+    while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+        cursor += 1;
+    }
+    if cursor >= bytes.len() || !matches!(bytes[cursor], b'=' | b':') {
+        return None;
+    }
+    cursor += 1;
+    while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+        cursor += 1;
+    }
+    if cursor >= bytes.len() {
+        return None;
+    }
+
+    if matches!(bytes[cursor], b'"' | b'\'') {
+        let quote = bytes[cursor];
+        let start = cursor + 1;
+        let mut end = start;
+        while end < bytes.len() {
+            let character = text[end..].chars().next()?;
+            if character == '\\' {
+                let next = end + character.len_utf8();
+                if next < bytes.len() {
+                    let escaped = text[next..].chars().next()?;
+                    end = next + escaped.len_utf8();
+                    continue;
+                }
+            }
+            if character == quote as char {
+                return (end > start).then_some((start, end));
+            }
+            end += character.len_utf8();
+        }
+        return (end > start).then_some((start, end));
+    }
+
+    let start = cursor;
+    let first_end = value_end(text, start);
+    if first_end == start {
+        return None;
+    }
+    if key == "authorization" {
+        let first = lower[start..first_end].to_ascii_lowercase();
+        if matches!(first.as_str(), "bearer" | "basic" | "token") {
+            let mut next = skip_whitespace(text, first_end);
+            let token_end = value_end(text, next);
+            if token_end > next {
+                next = token_end;
+            }
+            return Some((start, next));
+        }
+    }
+    Some((start, first_end))
+}
+
+fn value_end(text: &str, start: usize) -> usize {
+    let mut end = start;
+    for (offset, character) in text[start..].char_indices() {
+        if character.is_whitespace()
+            || matches!(character, ',' | ';' | ')' | ']' | '}' | '"' | '\'')
+        {
+            break;
+        }
+        end = start + offset + character.len_utf8();
+    }
+    end
+}
+
+fn skip_whitespace(text: &str, start: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut cursor = start;
+    while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+        cursor += 1;
+    }
+    cursor
+}
+
+fn is_identifier_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
+}
+
+fn redact_bearer_tokens(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0usize;
+    let mut index = 0usize;
+
+    while index < text.len() {
+        if lower[index..].starts_with("bearer")
+            && (index == 0 || !is_identifier_byte(lower.as_bytes()[index - 1]))
+        {
+            let after = index + "bearer".len();
+            let token_start = skip_whitespace(text, after);
+            if token_start > after {
+                let token_end = value_end(text, token_start);
+                if token_end > token_start {
+                    out.push_str(&text[copied..token_start]);
+                    out.push_str("[REDACTED]");
+                    copied = token_end;
+                    index = token_end;
+                    continue;
+                }
+            }
+        }
+        let Some(character) = text[index..].chars().next() else {
+            break;
+        };
+        index += character.len_utf8();
+    }
+
+    out.push_str(&text[copied..]);
+    out
+}
+
+fn redact_sk_tokens(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0usize;
+    let mut index = 0usize;
+
+    while index < text.len() {
+        if lower[index..].starts_with("sk-")
+            && (index == 0 || !is_identifier_byte(lower.as_bytes()[index - 1]))
+        {
+            let token_end = value_end(text, index);
+            if token_end > index + 3 {
+                out.push_str(&text[copied..index]);
+                out.push_str("[REDACTED]");
+                copied = token_end;
+                index = token_end;
+                continue;
+            }
+        }
+        let Some(character) = text[index..].chars().next() else {
+            break;
+        };
+        index += character.len_utf8();
+    }
+
+    out.push_str(&text[copied..]);
+    out
+}
+
+fn redact_credentials_in_urls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0usize;
+    let mut search_from = 0usize;
+
+    while let Some(offset) = text[search_from..].find('@') {
+        let at = search_from + offset;
+        let mut segment_start = at;
+        for (index, character) in text[..at].char_indices().rev() {
+            if character.is_whitespace()
+                || matches!(
+                    character,
+                    '"' | '\'' | '(' | ')' | ',' | ';' | '<' | '>' | '=' | '`'
+                )
+            {
+                segment_start = index + character.len_utf8();
+                break;
+            }
+            segment_start = index;
+        }
+
+        let mut userinfo_start = segment_start;
+        if let Some(scheme) = text[segment_start..at].rfind("://") {
+            userinfo_start = segment_start + scheme + 3;
+        }
+
+        if userinfo_start >= copied && text[userinfo_start..at].contains(':') {
+            out.push_str(&text[copied..userinfo_start]);
+            out.push_str("[REDACTED]");
+            copied = at + 1;
+        }
+        search_from = at + 1;
+    }
+
+    out.push_str(&text[copied..]);
+    out
 }
 
 /// Renders a countdown as `2d 3h 4m`, dropping units that are zero.
@@ -125,6 +452,28 @@ mod tests {
         assert_eq!(sanitize_message("  "), "unknown");
         assert_eq!(sanitize_message("bad\n  request"), "bad request");
         assert_eq!(sanitize_message(&"x".repeat(500)).chars().count(), 120);
+        assert_eq!(
+            sanitize_message("Authorization: Bearer secret-token"),
+            "Authorization: [REDACTED]"
+        );
+        assert_eq!(
+            sanitize_message("upstream rejected sk-abcdef123456"),
+            "upstream rejected [REDACTED]"
+        );
+        assert_eq!(
+            sanitize_message("proxy http://user:pass@example.com:8080 failed"),
+            "proxy http://[REDACTED]example.com:8080 failed"
+        );
+        assert_eq!(
+            sanitize_message(r#"{"api_key":"secret-value","error":"bad"}"#),
+            r#"{"api_key":"[REDACTED]","error":"bad"}"#
+        );
+    }
+
+    #[test]
+    fn clean_header_tokens_drop_control_characters() {
+        assert_eq!(clean_header_token(" sk-abc\r\n "), "sk-abc");
+        assert_eq!(clean_header_token("a\tb\u{7f}c"), "abc");
     }
 
     #[test]

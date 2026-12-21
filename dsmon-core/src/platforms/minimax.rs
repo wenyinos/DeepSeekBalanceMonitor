@@ -8,7 +8,10 @@ use std::time::Duration;
 
 use chrono::Local;
 
-use super::{epoch_to_reset_seconds, http_client, sanitize_message};
+use super::{
+    epoch_to_reset_seconds, http_client, read_limited_text, sanitize_message, HTML_BODY_LIMIT,
+    JSON_BODY_LIMIT,
+};
 use crate::model::PackageQuota;
 
 const HOST_CN: &str = "https://www.minimaxi.com";
@@ -68,16 +71,61 @@ pub fn fetch_quota(
         match ask(&client, host, path, api_key) {
             Ok(quota) => return Ok(quota),
             Err(error) => {
-                let again = attempt < ATTEMPTS && worth_another_try(&error);
-                last = error;
+                let again = attempt < ATTEMPTS && error.retryable();
+                last = error.into_message();
                 if !again {
                     break;
                 }
-                std::thread::sleep(RETRY_PAUSE);
+                retry_pause();
             }
         }
     }
     Err(last)
+}
+
+/// Waits before another attempt in short steps instead of one long sleep.
+fn retry_pause() {
+    const STEP: Duration = Duration::from_millis(100);
+    let mut remaining = RETRY_PAUSE;
+    while !remaining.is_zero() {
+        let step = STEP.min(remaining);
+        std::thread::sleep(step);
+        remaining -= step;
+    }
+}
+
+/// Why one request failed, and whether asking again could plausibly answer
+/// differently.
+#[derive(Debug)]
+enum AskError {
+    /// No HTTP response was received (a dropped connection or a timeout).
+    Transport(String),
+    /// The host answered with a non-success status.
+    Http {
+        status: reqwest::StatusCode,
+        message: String,
+    },
+    /// The response body could not be read or parsed.
+    Body(String),
+    /// The host answered in-band with an API-level failure.
+    Api(String),
+}
+
+impl AskError {
+    /// A rejected key or a missing path fails the same way every time.
+    fn retryable(&self) -> bool {
+        match self {
+            Self::Transport(_) | Self::Body(_) | Self::Api(_) => true,
+            Self::Http { status, .. } => !matches!(status.as_u16(), 401 | 403 | 404),
+        }
+    }
+
+    fn into_message(self) -> String {
+        match self {
+            Self::Transport(message) | Self::Body(message) | Self::Api(message) => message,
+            Self::Http { status, message } => format!("MiniMax API error {status}: {message}"),
+        }
+    }
 }
 
 /// One request, from the connection to the two windows.
@@ -86,7 +134,7 @@ fn ask(
     host: &str,
     path: &str,
     api_key: &str,
-) -> Result<PackageQuota, String> {
+) -> Result<PackageQuota, AskError> {
     let response = client
         .get(format!("{host}{path}"))
         .header("Accept", "application/json")
@@ -97,36 +145,23 @@ fn ask(
         // half of the same fix.
         .header("Connection", "close")
         .send()
-        .map_err(|error| format!("MiniMax request failed: {error}"))?;
+        .map_err(|error| AskError::Transport(format!("MiniMax request failed: {error}")))?;
 
-    if !response.status().is_success() {
-        let status = response.status();
-        let text = response.text().unwrap_or_default();
-        return Err(format!(
-            "MiniMax API error {status}: {}",
-            sanitize_message(&text)
-        ));
+    let status = response.status();
+    if !status.is_success() {
+        let text = read_limited_text(response, JSON_BODY_LIMIT).unwrap_or_default();
+        return Err(AskError::Http {
+            status,
+            message: sanitize_message(&text),
+        });
     }
 
-    let body: serde_json::Value = response
-        .error_for_status()
-        .map_err(|error| error.to_string())?
-        .json()
-        .map_err(|error| format!("MiniMax JSON parse failed: {error}"))?;
+    let body = read_limited_text(response, JSON_BODY_LIMIT)
+        .map_err(|error| AskError::Body(format!("MiniMax response read failed: {error}")))?;
+    let body: serde_json::Value = serde_json::from_str(&body)
+        .map_err(|error| AskError::Body(format!("MiniMax JSON parse failed: {error}")))?;
 
-    read_quota(&body, Local::now().timestamp())
-}
-
-/// Whether asking again could plausibly answer differently.
-///
-/// A dropped connection, a truncated body or a server-side hiccup answers
-/// differently on the second try. A key the host rejects will be rejected every
-/// time, and two seconds of waiting would only delay the message the user needs
-/// to see.
-fn worth_another_try(error: &str) -> bool {
-    ![" 401 ", " 403 ", " 404 "]
-        .iter()
-        .any(|status| error.contains(status))
+    read_quota(&body, Local::now().timestamp()).map_err(AskError::Api)
 }
 
 const STATUS_URL: &str = "https://status.minimax.io/";
@@ -148,7 +183,8 @@ pub fn fetch_status(http_proxy: &str) -> String {
         .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
         .send()
         .and_then(|response| response.error_for_status())
-        .and_then(|response| response.text());
+        .map_err(|error| error.to_string())
+        .and_then(|response| read_limited_text(response, HTML_BODY_LIMIT));
     match fetched {
         Ok(html) => parse_status_page(&html),
         Err(error) => {
@@ -310,22 +346,32 @@ mod tests {
 
     #[test]
     fn a_rejected_key_is_not_asked_about_again() {
-        assert!(worth_another_try(
-            "MiniMax request failed: connection closed before message completed"
-        ));
-        assert!(worth_another_try(
-            "MiniMax API error 500 Internal Server Error: "
-        ));
-        assert!(worth_another_try(
-            "MiniMax JSON parse failed: EOF while parsing"
-        ));
+        let retryable = |error: AskError| error.retryable();
+        assert!(retryable(AskError::Transport(
+            "MiniMax request failed: connection closed before message completed".to_owned()
+        )));
+        assert!(retryable(AskError::Http {
+            status: reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            message: String::new(),
+        }));
+        assert!(retryable(AskError::Body(
+            "MiniMax JSON parse failed: EOF while parsing".to_owned()
+        )));
 
         // A key the host rejects will be rejected on the second try too, and
         // the two seconds of waiting would only delay the message.
-        assert!(!worth_another_try(
-            "MiniMax API error 401 Unauthorized: invalid api key"
-        ));
-        assert!(!worth_another_try("MiniMax API error 403 Forbidden: "));
+        assert!(!retryable(AskError::Http {
+            status: reqwest::StatusCode::UNAUTHORIZED,
+            message: "invalid api key".to_owned(),
+        }));
+        assert!(!retryable(AskError::Http {
+            status: reqwest::StatusCode::FORBIDDEN,
+            message: String::new(),
+        }));
+        assert!(!retryable(AskError::Http {
+            status: reqwest::StatusCode::NOT_FOUND,
+            message: String::new(),
+        }));
     }
 
     #[test]

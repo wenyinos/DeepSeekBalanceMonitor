@@ -4,9 +4,11 @@
 //! same bitmap regardless of what is installed on the host.
 
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
+use std::sync::OnceLock;
 
-/// Digital display face used for the figure drawn on the icon.
-const FONT_BYTES: &[u8] = include_bytes!("../../assets/font/ShareTech-Regular.ttf");
+/// Digital display face used for the figure drawn on the icon, shared with the
+/// interface's own font setup.
+pub const DIGITS_FONT: &[u8] = include_bytes!("../../assets/font/ShareTech-Regular.ttf");
 
 /// The application's own artwork, the one a desktop shows in a task bar, a
 /// window list or an about box.
@@ -130,22 +132,31 @@ fn badge(icon: &mut TrayIcon) {
                 continue;
             };
             let alpha = coverage;
+            let source_alpha = pixel[3] as f32 / 255.0;
+            // Composite the badge over the artwork using its real alpha. The
+            // old code treated transparent pixels as opaque black and then
+            // forced alpha to 255, which painted a dark fringe around the
+            // rounded badge.
+            let out_alpha = alpha + source_alpha * (1.0 - alpha);
+            if out_alpha <= 0.0 {
+                continue;
+            }
             for channel in 0..3 {
-                pixel[channel] = (BADGE[channel] as f32 * alpha
-                    + pixel[channel] as f32 * (1.0 - alpha))
+                let under = pixel[channel] as f32 / 255.0;
+                let over = BADGE[channel] as f32 / 255.0;
+                let premultiplied = over * alpha + under * source_alpha * (1.0 - alpha);
+                pixel[channel] = ((premultiplied / out_alpha) * 255.0)
                     .round()
                     .clamp(0.0, 255.0) as u8;
             }
-            // The artwork is opaque, and the badge covers it: whatever alpha
-            // was there before is not worth carrying along.
-            pixel[3] = 255;
+            pixel[3] = (out_alpha * 255.0).round().clamp(0.0, 255.0) as u8;
         }
     }
 }
 
 /// Draws the icon described by `spec`.
 pub fn render(spec: &IconSpec<'_>) -> TrayIcon {
-    let size = spec.size.max(8);
+    let size = spec.size.clamp(8, 512);
     let mut buffer = vec![0u8; (size * size * 4) as usize];
 
     let radius = (size as f32 * 0.22).max(2.0);
@@ -208,7 +219,11 @@ fn draw_label(buffer: &mut [u8], size: u32, label: &str, foreground: [u8; 3]) {
     if label.is_empty() {
         return;
     }
-    let Ok(font) = FontRef::try_from_slice(FONT_BYTES) else {
+    static FONT: OnceLock<Option<FontRef<'static>>> = OnceLock::new();
+    let Some(font) = FONT
+        .get_or_init(|| FontRef::try_from_slice(DIGITS_FONT).ok())
+        .as_ref()
+    else {
         return;
     };
 
@@ -292,7 +307,9 @@ fn measure(font: &FontRef<'_>, scale: PxScale, label: &str) -> (f32, f32, f32) {
     let mut previous = None;
     for character in label.chars() {
         let glyph_id = scaled.glyph_id(character);
-        width += scaled.kern(previous.unwrap_or(glyph_id), glyph_id);
+        if let Some(previous_id) = previous {
+            width += scaled.kern(previous_id, glyph_id);
+        }
         width += scaled.h_advance(glyph_id);
         previous = Some(glyph_id);
     }

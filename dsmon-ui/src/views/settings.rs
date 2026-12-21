@@ -72,6 +72,9 @@ pub struct State {
     pub notice: Option<String>,
     /// Set while an erase is waiting for a second click.
     pub pending_clear: bool,
+    /// Whether the confirmation was raised by the page's main Save button, so
+    /// confirming it saves the whole draft instead of only the keys.
+    pub pending_clear_save: bool,
     /// Platforms that already have a key stored.
     pub configured: std::collections::BTreeSet<String>,
     /// Accounts that already have a key stored.
@@ -97,6 +100,7 @@ impl State {
             restore_path: String::new(),
             notice: None,
             pending_clear: false,
+            pending_clear_save: false,
             configured,
             stored,
         }
@@ -107,6 +111,17 @@ impl State {
     pub fn reset(&mut self, config: AppConfig) {
         let configured = std::mem::take(&mut self.configured);
         *self = Self::new(config, configured);
+    }
+
+    /// Recomputes which accounts already have a stored secret.
+    pub fn refresh_stored(&mut self) {
+        self.stored = self
+            .draft
+            .accounts
+            .iter()
+            .filter(|account| matches!(storage::read_secret(&account.id), Ok(Some(_))))
+            .map(|account| account.id.clone())
+            .collect();
     }
 }
 
@@ -219,6 +234,7 @@ fn credentials_card(
                 }
                 if ui.button(view.text("cancel")).clicked() {
                     state.pending_clear = false;
+                    state.pending_clear_save = false;
                 }
             });
         }
@@ -260,7 +276,9 @@ fn credentials_card(
                 });
             }
             if let Some(index) = remove {
-                state.draft.accounts.remove(index);
+                let removed = state.draft.accounts.remove(index);
+                state.keys.remove(&removed.id);
+                state.codearts_keys.remove(&removed.id);
             }
             if let Some(id) = test {
                 *action = Some(Action::TestAccount(id));
@@ -333,9 +351,6 @@ fn account_row(
             if ak.is_empty() && sk.is_empty() {
                 keys.remove(&id);
                 key_text.clear();
-            } else if ak == "0" && sk.is_empty() {
-                keys.insert(id.clone(), "0".to_owned());
-                key_text = "0".to_owned();
             } else {
                 let combined = format!("{ak}\n{sk}");
                 keys.insert(id.clone(), combined.clone());
@@ -380,9 +395,9 @@ fn account_row(
         } else {
             (view.text("key_status_missing"), palette.warning)
         };
-        let mut response = ui.label(RichText::new(status).size(10.0).color(color));
+        let response = ui.label(RichText::new(status).size(10.0).color(color));
         if let Some(result) = result {
-            response = response.on_hover_text(&result.message);
+            response.on_hover_text(&result.message);
         }
         if ui.small_button(view.text("test_key")).clicked() {
             *test = Some(account.id.clone());
@@ -420,6 +435,17 @@ fn account_row(
         );
         ui.checkbox(&mut account.alert_enabled, view.text("account_alerts"));
     });
+}
+
+/// Combines a CodeArts AK/SK pair into the stored two-line secret.
+/// Returns `None` when either half is blank.
+fn codearts_secret(ak: &str, sk: &str) -> Option<String> {
+    let (ak, sk) = (ak.trim(), sk.trim());
+    if ak.is_empty() || sk.is_empty() {
+        None
+    } else {
+        Some(format!("{ak}\n{sk}"))
+    }
 }
 
 /// The row that adds another account of one mode.
@@ -506,18 +532,15 @@ fn add_account_row(
                         monthly_budget: 0.0,
                     });
                 let secret = if codearts {
-                    if ak.is_empty() && sk.is_empty() {
-                        None
-                    } else if ak == "0" && sk.is_empty() {
-                        Some("0".to_owned())
-                    } else {
-                        Some(format!("{ak}\n{sk}"))
-                    }
+                    codearts_secret(&ak, &sk)
                 } else {
                     Some(state.new_key.trim().to_owned()).filter(|value| !value.is_empty())
                 };
                 if let Some(secret) = secret {
-                    state.keys.insert(id, secret);
+                    state.keys.insert(id.clone(), secret);
+                    if codearts {
+                        state.codearts_keys.insert(id, (ak, sk));
+                    }
                 }
                 state.new_key.clear();
                 state.new_ak.clear();

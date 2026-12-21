@@ -19,11 +19,32 @@ on:
       - "packaging/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "rust-toolchain.toml"
       - ".github/workflows/linux.yml"
   workflow_dispatch:
 
 jobs:
+  check:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install Rust
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain stable --component rustfmt,clippy
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Check formatting
+        run: cargo fmt --all --check
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets
+
   build:
+    needs: check
     # Both architectures this version ships for, each built on a runner of that
     # architecture: the packages are made from a binary built on the same kind
     # of machine they will run on.
@@ -41,7 +62,7 @@ jobs:
     # keeps newer symbols out of the binary, so no separate check is needed.
     container: debian:12
     permissions:
-      contents: write
+      contents: read
 
     steps:
       - name: Install build dependencies
@@ -52,16 +73,16 @@ jobs:
             imagemagick rpm
 
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-            | sh -s -- -y --profile minimal --default-toolchain stable --component rustfmt
+            | sh -s -- -y --profile minimal --default-toolchain stable --component rustfmt,clippy
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
-      - name: Check formatting
-        run: cargo fmt --all --check
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Run tests
         run: cargo test --workspace --locked
@@ -75,8 +96,12 @@ jobs:
         run: |
           for binary in target/release/dsmon2 target/release/dsmon2-widget; do
             file "$binary"
-            echo -n "highest glibc symbol in $binary: "
-            objdump -T "$binary" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1
+            highest="$(objdump -T "$binary" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1)"
+            echo "highest glibc symbol in $binary: $highest"
+            if [ "$(printf '%s\n' "${highest#GLIBC_}" 2.36 | sort -Vu | tail -1)" != "2.36" ]; then
+              echo "glibc floor regression in $binary: $highest > 2.36" >&2
+              exit 1
+            fi
           done
 
       # The container runs `sh`, and the version is a line of the workspace
@@ -84,14 +109,21 @@ jobs:
       - name: Resolve the version
         id: version
         run: |
-          case "${GITHUB_REF_NAME}" in
-            v*) version="${GITHUB_REF_NAME#v}" ;;
-            *) version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" ;;
-          esac
-          if [ -z "$version" ]; then
+          manifest_version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          if [ -z "$manifest_version" ]; then
             echo "the version could not be read" >&2
             exit 1
           fi
+          case "${GITHUB_REF_NAME}" in
+            v*)
+              version="${GITHUB_REF_NAME#v}"
+              if [ "$version" != "$manifest_version" ]; then
+                echo "tag version $version does not match Cargo.toml version $manifest_version" >&2
+                exit 1
+              fi
+              ;;
+            *) version="$manifest_version" ;;
+          esac
           echo "value=$version" >> "$GITHUB_OUTPUT"
           echo "version: $version"
 
@@ -106,7 +138,7 @@ jobs:
           cat "checksums-${{ matrix.arch }}.txt"
 
       - name: Upload packages
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: deepseek-balance-monitor-linux-${{ matrix.arch }}
           path: |
@@ -127,11 +159,8 @@ jobs:
       cancel-in-progress: false
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
       - name: Collect the packages
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: deepseek-balance-monitor-linux-*
           merge-multiple: true
@@ -158,7 +187,7 @@ jobs:
       # download the files of that version: a `latest` link would have to be the
       # file's exact name, and those carry the version too.
       - name: Publish release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: |
             packages/*.deb

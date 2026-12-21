@@ -16,7 +16,7 @@ use dsmon_core::storage;
 use egui::RichText;
 use egui_plot::{Line, Plot, PlotPoints};
 
-use super::{card, progress_line, usage_color, View};
+use super::{card, progress_line, status_color, status_dot, usage_color, View};
 use crate::theme::Palette;
 
 /// How far back each plan's chart looks.
@@ -24,6 +24,10 @@ const HISTORY_DAYS: u64 = 30;
 
 /// Fixed height of a chart card's heading row.
 const HEADING_ROW_HEIGHT: f32 = 30.0;
+
+/// Extra room one plan card needs when it carries the platform's service
+/// status line (MiniMax).
+const SERVICE_STATUS_HEIGHT: f32 = 34.0;
 
 /// What the page asks the application to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,7 +105,7 @@ pub fn show(
     // than once, once per account.
     let configured: Vec<(&PlatformMeta, &dsmon_core::config::AccountConfig)> = accounts
         .iter()
-        .filter(|account| configured.contains(&account.platform))
+        .filter(|account| configured.contains(&account.id))
         .filter_map(|account| {
             catalog::find(&account.platform)
                 .filter(|meta| meta.mode == Mode::Package)
@@ -120,12 +124,16 @@ pub fn show(
         // One height for every card on the page, sized by the plan that carries
         // the most windows: a card that followed its own contents left the page
         // ragged, and the row is easier to read when the cards line up.
-        let height = super::subscription_card_height(
+        let has_status = configured
+            .iter()
+            .any(|(meta, _)| snapshot.platform_status.contains_key(meta.key));
+        let height = plan_card_height(
             configured
                 .iter()
                 .map(|(meta, _)| meta.windows.len())
                 .max()
                 .unwrap_or(2),
+            has_status,
         );
 
         // Two per row, so a growing list keeps the same rhythm.
@@ -183,6 +191,17 @@ fn plan_card(
                 .color(palette.text_primary)
                 .strong(),
         );
+        if let Some(status) = snapshot.platform_status.get(meta.key) {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                status_dot(ui, status_color(palette, status));
+                ui.label(
+                    RichText::new(crate::i18n::status_text(view.lang, status))
+                        .size(12.0)
+                        .color(palette.text_primary),
+                );
+            });
+        }
         ui.add_space(10.0);
 
         match reading {
@@ -251,6 +270,7 @@ fn plan_card(
             ui,
             view,
             &title,
+            &account.id,
             points,
             meta.key == storage::KEY_COMMAND_CODE,
             account_day,
@@ -260,6 +280,17 @@ fn plan_card(
     }
 
     panel
+}
+
+/// The height the page draws every plan card at, including the service status
+/// line when one of the plans carries it.
+fn plan_card_height(windows: usize, has_status: bool) -> f32 {
+    super::subscription_card_height(windows)
+        + if has_status {
+            SERVICE_STATUS_HEIGHT
+        } else {
+            0.0
+        }
 }
 
 /// The used share of one window, absent when the plan does not report it.
@@ -338,7 +369,7 @@ fn pace_line(
 ) -> Option<(String, egui::Color32)> {
     let rate = snapshot.window_rates.get(platform)?.get(window)?;
     let pace = format!(
-        "{} {}%",
+        "{} {}",
         view.text("pace_per_day"),
         dsmon_core::history::format_percent(rate.percent_per_day())
     );
@@ -360,6 +391,7 @@ fn usage_chart(
     ui: &mut egui::Ui,
     view: &View<'_>,
     title: &str,
+    account_id: &str,
     points: &[SubscriptionPoint],
     billing_day_field: bool,
     billing_day: u8,
@@ -447,7 +479,7 @@ fn usage_chart(
             .width(2.0);
 
         let label_for = labels.clone();
-        Plot::new(format!("subscription-trend-{title}"))
+        Plot::new(format!("subscription-trend-{account_id}"))
             .height(150.0)
             .allow_drag(false)
             .allow_zoom(false)
@@ -481,6 +513,8 @@ mod tests {
     ///
     /// A floor of zero asks for the card's natural height: what it draws, with
     /// nothing added.
+    ///
+    /// Plans with a status page carry the status row the page makes room for.
     fn card_height(plan: &str, rows: usize) -> f32 {
         let context = egui::Context::default();
         crate::fonts::install(&context);
@@ -514,13 +548,18 @@ mod tests {
         }
 
         let mut snapshot = Snapshot::default();
+        if meta.key.starts_with("minimax_") {
+            snapshot
+                .platform_status
+                .insert(meta.key.to_owned(), "none".to_owned());
+        }
         snapshot
             .packages
             .insert(plan.to_owned(), Subscription::Loaded(package));
         snapshot.window_rates.insert(plan.to_owned(), rates);
 
         let state = State::new(1);
-        let height = crate::views::subscription_card_height(rows);
+        let height = plan_card_height(rows, snapshot.platform_status.contains_key(meta.key));
         let account = dsmon_core::config::AccountConfig {
             id: plan.to_owned(),
             platform: plan.to_owned(),
@@ -571,7 +610,7 @@ mod tests {
     /// makes the row line up.
     #[test]
     fn a_card_takes_the_height_the_page_gives_it() {
-        let page = crate::views::subscription_card_height(3);
+        let page = plan_card_height(3, false);
 
         // The frame's own 12-point margins, inside and outside.
         let natural = card_height("opencode_go", 0);
@@ -586,10 +625,11 @@ mod tests {
             page + 24.0,
             "the fullest card is drawn at the page's height"
         );
+        let with_status = plan_card_height(3, true);
         assert_eq!(
             card_height("minimax_token_cn", 3),
-            page + 24.0,
-            "and a plan with two windows is padded to it"
+            with_status + 24.0,
+            "a plan with a service status row is padded to the taller page"
         );
     }
 

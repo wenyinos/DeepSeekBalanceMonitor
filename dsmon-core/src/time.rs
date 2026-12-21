@@ -41,7 +41,7 @@ pub fn is_off_peak() -> bool {
 pub fn parse_local(value: &str) -> Option<DateTime<Local>> {
     chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S")
         .ok()
-        .and_then(|naive| naive.and_local_timezone(Local).single())
+        .and_then(|naive| naive.and_local_timezone(Local).earliest())
 }
 
 #[cfg(test)]

@@ -26,9 +26,9 @@ const STANDARD: [f32; 2] = [380.0, 600.0];
 const COMPACT: [f32; 2] = [320.0, 330.0];
 const MIN_SIZE: [f32; 2] = [280.0, 240.0];
 
-const HEADER: f32 = 34.0;
-const FOOTER: f32 = 26.0;
-const PADDING: f32 = 14.0;
+const HEADER: f32 = 28.0;
+const FOOTER: f32 = 22.0;
+const PADDING: f32 = 10.0;
 
 /// How wide the band along the left, right and bottom edges is, in points.
 /// That band is what moves the window.
@@ -247,6 +247,9 @@ struct Widget {
     taskbar_tries: u8,
     /// Platforms whose account cards are folded away in the panel.
     collapsed: BTreeSet<String>,
+    /// When the configuration file was last read, and the mtime it had.
+    config_checked: Instant,
+    config_mtime: Option<std::time::SystemTime>,
     /// The claim on being the running copy, kept for the process's lifetime.
     _instance: crate::instance::Guard,
 }
@@ -269,6 +272,9 @@ impl Widget {
             size: config.widget_window_size,
         };
         let collapsed = config.widget_collapsed_platforms.iter().cloned().collect();
+        let config_mtime = std::fs::metadata(dsmon_core::paths::config_file())
+            .and_then(|metadata| metadata.modified())
+            .ok();
         let tray_commands: tray::Queue = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let tray = tray::Tray::spawn(
             &config.ui_language,
@@ -277,7 +283,7 @@ impl Widget {
         );
 
         Self {
-            link: client::Link::start(DAYS[1]),
+            link: client::Link::start(DAYS[1], ctx.clone()),
             config,
             stored,
             settling: None,
@@ -288,6 +294,8 @@ impl Widget {
             requests,
             taskbar_tries: 0,
             collapsed,
+            config_checked: Instant::now(),
+            config_mtime,
             _instance: instance,
         }
     }
@@ -347,6 +355,20 @@ impl Widget {
 
     /// Applies whatever changed in the configuration.
     fn follow_config(&mut self, ctx: &egui::Context) {
+        // Reading and parsing the whole configuration every frame is wasted
+        // work: check at most every two seconds, and only reload when the file
+        // actually changed.
+        if self.config_checked.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        self.config_checked = Instant::now();
+        let mtime = std::fs::metadata(dsmon_core::paths::config_file())
+            .and_then(|metadata| metadata.modified())
+            .ok();
+        if mtime.is_some() && mtime == self.config_mtime {
+            return;
+        }
+        self.config_mtime = mtime;
         let fresh = AppConfig::load();
 
         // The tray entry is the other end of this setting, and unticking it
@@ -707,7 +729,7 @@ impl eframe::App for Widget {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         // Frames are drawn on demand, and the readings arrive from another
         // thread: without a heartbeat a new one would sit unseen.
-        ctx.request_repaint_after(Duration::from_millis(500));
+        ctx.request_repaint_after(Duration::from_secs(2));
         self.keep_out_of_taskbar(frame);
         // Whether the tray icon is really there is a question only Windows
         // asks, and it asks it late (see `Tray::report`).
@@ -745,15 +767,14 @@ impl eframe::App for Widget {
 
         egui::Frame::NONE
             .fill(panel)
-            .corner_radius(CornerRadius::same(16))
+            .corner_radius(CornerRadius::same(14))
             .stroke(Stroke::new(
                 1.0,
-                Color32::from_rgba_unmultiplied(
-                    0xff,
-                    0xff,
-                    0xff,
-                    if palette.dark { 33 } else { 20 },
-                ),
+                if palette.dark {
+                    Color32::from_rgba_unmultiplied(0xff, 0xff, 0xff, 33)
+                } else {
+                    Color32::from_rgba_unmultiplied(0x00, 0x00, 0x00, 20)
+                },
             ))
             .inner_margin(egui::Margin::same(PADDING as i8))
             .show(ui, |ui| {
@@ -837,9 +858,9 @@ impl Widget {
         for kind in ["close", "settings", "pin", "refresh", "opacity", "theme"] {
             let button = egui::Rect::from_center_size(
                 egui::pos2(cursor - 13.0, centre),
-                egui::vec2(22.0, 24.0),
+                egui::vec2(20.0, 22.0),
             );
-            cursor -= 26.0;
+            cursor -= 23.0;
 
             // Refresh is the one button that needs something from the
             // application, so it is dead while the application is away and
@@ -982,14 +1003,16 @@ impl Widget {
     ) -> Option<cards::Action> {
         let mut action = None;
 
+        // The connection is fine; it is the format that is not. Saying so is
+        // the contract's own rule — better than showing the half of the payload
+        // that happened to parse, so the banner is all there is.
+        if live.connected && live.mismatched {
+            cards::version_banner(ui, look);
+            return None;
+        }
         // Old readings stay on screen, greyed, with the strip that says so.
         if !live.connected {
             cards::offline_banner(ui, look);
-        } else if live.mismatched {
-            // The connection is fine; it is the format that is not. Saying so
-            // is the contract's own rule — better than showing the half of the
-            // payload that happened to parse.
-            cards::version_banner(ui, look);
         }
 
         match payload {
@@ -1024,6 +1047,53 @@ impl Widget {
                                         .size(10.0)
                                         .color(look.palette.text_secondary),
                                 );
+                                if folded {
+                                    let summary = if group
+                                        .iter()
+                                        .all(|platform| platform.kind == "payg")
+                                    {
+                                        let mut totals: std::collections::BTreeMap<String, f64> =
+                                            std::collections::BTreeMap::new();
+                                        for platform in group.iter() {
+                                            if let Some(balance) = platform.balances.first() {
+                                                *totals
+                                                    .entry(balance.currency.clone())
+                                                    .or_default() += balance.total_balance;
+                                            }
+                                        }
+                                        let sum = totals
+                                            .iter()
+                                            .map(|(currency, amount)| {
+                                                format!(
+                                                    "{} {currency}",
+                                                    dsmon_core::history::format_amount(*amount)
+                                                )
+                                            })
+                                            .collect::<Vec<_>>()
+                                            .join(" ");
+                                        format!("{} {sum}", tr(look.lang, "widget_group_total"))
+                                    } else {
+                                        let highest = group
+                                            .iter()
+                                            .flat_map(|platform| {
+                                                platform
+                                                    .windows
+                                                    .iter()
+                                                    .map(|window| window.usage_percent)
+                                            })
+                                            .fold(0.0_f64, f64::max);
+                                        format!(
+                                            "{} {:.0}%",
+                                            tr(look.lang, "widget_group_peak"),
+                                            highest
+                                        )
+                                    };
+                                    ui.label(
+                                        RichText::new(summary)
+                                            .size(10.0)
+                                            .color(look.palette.text_secondary),
+                                    );
+                                }
                             });
                             ui.add_space(4.0);
                         }
