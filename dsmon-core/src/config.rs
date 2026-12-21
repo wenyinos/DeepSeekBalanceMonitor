@@ -636,19 +636,18 @@ fn write_config(config: &AppConfig) -> Result<(), String> {
 
 #[cfg(windows)]
 fn rename_into_place(temporary: &std::path::Path, path: &std::path::Path) -> std::io::Result<()> {
-    let mut last = None;
-    match std::fs::rename(temporary, path) {
+    let mut last = match std::fs::rename(temporary, path) {
         Ok(()) => return Ok(()),
-        Err(error) => last = Some(error),
-    }
+        Err(error) => error,
+    };
     for _ in 0..5 {
         std::thread::sleep(std::time::Duration::from_millis(15));
         match std::fs::rename(temporary, path) {
             Ok(()) => return Ok(()),
-            Err(error) => last = Some(error),
+            Err(error) => last = error,
         }
     }
-    Err(last.unwrap_or_else(|| std::io::Error::other("the rename failed")))
+    Err(last)
 }
 
 #[cfg(not(windows))]

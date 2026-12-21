@@ -133,15 +133,13 @@ pub fn earlier_config_dir() -> PathBuf {
 
 /// The directory the earlier builds keep their state in.
 pub fn earlier_state_dir() -> PathBuf {
+    #[cfg(windows)]
+    if test_root().is_some() {
+        return earlier_config_dir();
+    }
+    #[cfg(unix)]
     if let Some(root) = test_root() {
-        #[cfg(windows)]
-        {
-            return earlier_config_dir();
-        }
-        #[cfg(unix)]
-        {
-            return root.join("state").join(EARLIER_DIR);
-        }
+        return root.join("state").join(EARLIER_DIR);
     }
     #[cfg(windows)]
     {
