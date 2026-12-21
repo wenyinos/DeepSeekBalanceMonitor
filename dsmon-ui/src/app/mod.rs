@@ -248,9 +248,11 @@ impl App {
             .first()
             .map(|account| account.id.clone())
             .unwrap_or_else(|| dsmon_core::storage::KEY_DEEPSEEK.to_owned());
-        let mut history = views::history::State::default();
-        history.platform = first_platform.clone();
-        history.account = first_account;
+        let history = views::history::State {
+            platform: first_platform.clone(),
+            account: first_account,
+            ..views::history::State::default()
+        };
         let start_page = if configured.is_empty() {
             Page::Settings
         } else {

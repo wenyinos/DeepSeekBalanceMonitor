@@ -25,6 +25,7 @@ pub enum Action {
 }
 
 /// Draws the page.
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut egui::Ui,
     view: &View<'_>,
