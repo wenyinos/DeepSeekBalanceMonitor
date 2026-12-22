@@ -480,8 +480,14 @@ pub fn activity_card(
                 chosen == Some(plan.account_id.as_str()),
             ));
         }
+        struct TabEntry<'a> {
+            id: Option<String>,
+            label: &'a str,
+            selected: bool,
+            width: f32,
+        }
         let tab_gap = 4.0_f32;
-        let mut rows: Vec<Vec<(Option<String>, &str, bool, f32)>> = vec![Vec::new()];
+        let mut rows: Vec<Vec<TabEntry<'_>>> = vec![Vec::new()];
         let mut row_x = 0.0_f32;
         for (id, label, selected) in items {
             let w = tab_width(ui, look, label).min(card_width);
@@ -497,19 +503,24 @@ pub fn activity_card(
                 row_x += need;
             }
             if let Some(last_row) = rows.last_mut() {
-                last_row.push((id, label, selected, w));
+                last_row.push(TabEntry {
+                    id,
+                    label,
+                    selected,
+                    width: w,
+                });
             }
         }
         let row_count = rows.len();
         for (row_index, tab_row) in rows.into_iter().enumerate() {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(tab_gap, 3.0);
-                for (id, label, selected, w) in tab_row {
-                    let response = tab(ui, look, label, selected, w);
+                for entry in tab_row {
+                    let response = tab(ui, look, entry.label, entry.selected, entry.width);
                     if response.clicked() {
-                        action = Some(Action::ShowActivity(id));
+                        action = Some(Action::ShowActivity(entry.id));
                     }
-                    response.on_hover_text(label);
+                    response.on_hover_text(entry.label);
                 }
             });
             if row_index + 1 < row_count {
