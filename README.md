@@ -1,4 +1,4 @@
-# DeepSeek Balance Monitor 2.4.6
+# DeepSeek Balance Monitor 2.4.7
 
 A desktop application for Windows and Linux that keeps an eye on your DeepSeek account — and on
 the other providers it knows — from the system tray. One Rust application, one user interface,
@@ -30,6 +30,12 @@ The desktop widget and the main window share the same payload and wording throug
 fetches, snapshots carry a revision that wakes the interface and gates tray/alert work, the large
 storage/widget/app/notify files are split by responsibility, and CI runs fmt plus a zero-warning
 clippy gate.
+
+**2.4.7** fixes desktop widget overflow and overlap under locked widths: cards and the panel frame
+account for `inner_margin` plus stroke width, package windows use fixed-column rows with short
+labels, the activity card wraps account tabs by measured pixel width above a two-column stats,
+legend and 7×5 heat map layout, platform group fold arrows are drawn as vectors, and both release
+workflows now write the same complete release notes.
 
 ![Overview and desktop widget](assets/preview_overview.png)
 
@@ -152,7 +158,7 @@ Toolchain: stable. The Linux packages are built in a Debian 12 container so the 
 glibc 2.36 floor:
 
 ```bash
-packaging/build-packages.sh 2.4.6 arm64 target/release/dsmon2 dist
+packaging/build-packages.sh 2.4.7 arm64 target/release/dsmon2 dist
 ```
 
 See [CHANGELOG.md](docs/CHANGELOG.md) for what changed in this version.

@@ -2,6 +2,33 @@
 
 All notable changes to DeepSeek Balance Monitor are documented here.
 
+## Rust v2.4.7 (2026-12-22)
+
+### Fixed
+
+- **Desktop widget locked-width overflow**: both the outer panel and every card now size from
+  `ui.available_width()` inside `Frame::show` (accounting for `inner_margin` and the 1 px stroke),
+  `ScrollArea` caps its max width and reserves 8 px for the scrollbar, and card titles, balance
+  rate/spend lines, and group headings truncate cleanly instead of pushing past the right edge.
+- **Package window rows**: each quota window is painted into a fixed-width single row with clipped
+  columns — compact short window labels (`widget_win_*` in English and Chinese; full name kept in
+  the hover tooltip), a 6 px rounded bar, right-aligned percentage (fitting `93.34%` / `100%`),
+  and optional reset countdown.
+- **Activity card overlap**: the activity card now places its title and pixel-measured wrapped
+  account tabs across the full width, with active/peak stats plus a 5-step colour legend on the
+  left and the 7×5 heat map on the right.
+- **Missing fold glyph & footer crowding**: platform group fold arrows are drawn as vector
+  triangles instead of Unicode characters (`▸`/`▾`), and the footer middle column only appears at
+  inner widths `>= 380` px so the status and timestamp never collide in standard (380 px) or
+  compact (320 px) windows.
+
+### Changed
+
+- **Release workflow**: Windows and Linux release jobs now publish the same complete release notes
+  regardless of which platform finishes first.
+- **Tests**: added off-screen layout regression tests verifying zero horizontal overflow at both
+  locked widget widths in Chinese and English, plus coverage for every short window label key.
+
 ## Rust v2.4.6 (2026-12-22)
 
 ### Changed

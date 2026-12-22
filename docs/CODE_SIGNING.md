@@ -417,8 +417,8 @@ wix build packaging/windows/widget.wxs -arch x64 \
 ## 2.0 的发布命令
 
 ```bash
-git tag -a v2.4.6 -m "v2.4.6"
-git push origin v2.4.6
+git tag -a v2.4.7 -m "v2.4.7"
+git push origin v2.4.7
 ```
 
 两个工作流各自出包，每个架构四个：
