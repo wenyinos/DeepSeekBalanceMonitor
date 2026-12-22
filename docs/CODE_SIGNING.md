@@ -428,4 +428,4 @@ git push origin v2.4.7
 | Linux | `deepseek-balance-monitor_<版本>_<amd64\|arm64>.deb` 与 `.rpm` | `deepseek-balance-monitor-widget_<版本>_<amd64\|arm64>.deb` 与 `.rpm` |
 | Windows | `deepseek-balance-monitor-<版本>-windows-<x64\|arm64>.msi` | `deepseek-balance-monitor-widget-<版本>-windows-<x64\|arm64>.msi` |
 
-小工具的版本号跟着主项目的 tag 走，但两者可以分开装、分开升级。每个架构各带一份 SHA256 校验和。
+小工具的版本号跟着主项目的 tag 走，但两者可以分开装、分开升级。Release 同附一份汇总的 `checksums.txt`，包含 Linux 与 Windows 全部安装包的 SHA256 校验和。

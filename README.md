@@ -106,7 +106,7 @@ the accounts that hold a key appear in the sidebar and on the subscription page.
 
 **[Download the latest release](https://github.com/wenyinos/DeepSeekBalanceMonitor/releases/latest)** —
 each release's notes carry a download table split by platform and architecture, with a link on every
-file name, plus `checksums-*.txt` in the same release for verifying the SHA256.
+file name, plus `checksums.txt` (covering all Linux and Windows packages) in the same release for verifying SHA256.
 
 The application and the **desktop widget** are packaged apart: install the application alone, or
 both, and upgrade the two separately. XWayland, OpenGL and EGL are required; Vulkan is only needed

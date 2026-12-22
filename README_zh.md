@@ -86,7 +86,7 @@ Windows 与 Linux 的发版说明。
 
 **[下载最新版](https://github.com/wenyinos/DeepSeekBalanceMonitor/releases/latest)** —— 每个版本的更新
 记录里都有一张**按平台与架构分好的下载表**，直接点表里的文件名即可下载该版本的文件；同一条记录里
-还附 `checksums-*.txt`，可核对 SHA256。
+还附汇总的 `checksums.txt`（含 Linux 与 Windows 全部安装包），可核对 SHA256。
 
 **主程序与桌面小工具各是一个包**：可以只装主程序，也可以两个都装、分别升级。包内已声明应用所需的
 依赖：XWayland、OpenGL 与 EGL 为必需，Vulkan 仅在使用可选的 wgpu 渲染器时需要；简体中文字体为推荐；正常安装会自动拉齐字体，英文界面不装

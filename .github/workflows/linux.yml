@@ -133,9 +133,6 @@ jobs:
         run: |
           packaging/build-packages.sh "${{ steps.version.outputs.value }}" \
             "${{ matrix.arch }}" target/release/dsmon2 dist
-          cd dist
-          sha256sum ./*.deb ./*.rpm > "checksums-${{ matrix.arch }}.txt"
-          cat "checksums-${{ matrix.arch }}.txt"
 
       - name: Upload packages
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -144,7 +141,6 @@ jobs:
           path: |
             dist/*.deb
             dist/*.rpm
-            dist/checksums-*.txt
 
   # One release, not one per build: the jobs wait for every architecture, and
   # the group keeps the two workflows from creating the same release at once.
@@ -169,6 +165,21 @@ jobs:
       - name: List them
         run: ls -l packages
 
+      - name: Write checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          (cd packages && sha256sum ./*.deb ./*.rpm) | sed 's|  \./|  |' > current.txt
+          if gh release download "$TAG_NAME" -R "$REPO" -p checksums.txt -O existing.txt 2>/dev/null; then
+            tr -d '\r' < existing.txt | grep -vE '^[[:space:]]*$|\.(deb|rpm)$' > other.txt || true
+            cat other.txt current.txt | LC_ALL=C sort -k2,2 -u > packages/checksums.txt
+          else
+            LC_ALL=C sort -k2,2 -u current.txt > packages/checksums.txt
+          fi
+          cat packages/checksums.txt
+
       # The version, read off the tag right here. The build job reads it too,
       # but a step's output does not cross jobs: the first release written
       # without this had an empty version in every link, and every one of them
@@ -192,12 +203,12 @@ jobs:
           files: |
             packages/*.deb
             packages/*.rpm
-            packages/checksums-*.txt
+            packages/checksums.txt
           body: |
             ## 下载
 
             主程序与桌面小工具**各是一个包**：可以只装主程序，也可以两个都装、分别升级。
-            每个架构另附 `checksums-*.txt`，可核对 SHA256。本版改了什么见
+            另附 `checksums.txt`（含 Linux 与 Windows 全部安装包），可核对 SHA256。本版改了什么见
             [CHANGELOG](https://github.com/wenyinos/DeepSeekBalanceMonitor/blob/rust-2.x/docs/CHANGELOG_zh.md)。
 
             **Linux**（Debian / Ubuntu 用 `.deb`，Fedora 系用 `.rpm`）

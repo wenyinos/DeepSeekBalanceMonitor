@@ -322,18 +322,6 @@ jobs:
             throw "signing is configured but signed-widget-msi was not produced"
           }
 
-      - name: Write the checksums
-        shell: pwsh
-        run: |
-          $assets = @(
-            "${{ steps.version.outputs.asset }}.msi",
-            "${{ steps.version.outputs.widget }}.msi"
-          )
-          $assets | ForEach-Object {
-            "$((Get-FileHash "build/$_" -Algorithm SHA256).Hash)  $_"
-          } | Out-File "build/checksums-${{ matrix.arch }}.txt" -Encoding ascii
-          Get-Content "build/checksums-${{ matrix.arch }}.txt"
-
       # Two installers, one per program; the bare executables are only ever
       # wrapped.
       - name: Upload the installers
@@ -343,7 +331,6 @@ jobs:
           path: |
             build/${{ steps.version.outputs.asset }}.msi
             build/${{ steps.version.outputs.widget }}.msi
-            build/checksums-${{ matrix.arch }}.txt
 
   # The installer is published once, after both architectures are built, and
   # the group keeps this workflow and the Linux one off the same release.
@@ -368,6 +355,21 @@ jobs:
       - name: List them
         run: ls -l packages
 
+      - name: Write checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          (cd packages && sha256sum ./*.msi) | sed 's|  \./|  |' > current.txt
+          if gh release download "$TAG_NAME" -R "$REPO" -p checksums.txt -O existing.txt 2>/dev/null; then
+            tr -d '\r' < existing.txt | grep -vE '^[[:space:]]*$|\.msi$' > other.txt || true
+            cat other.txt current.txt | LC_ALL=C sort -k2,2 -u > packages/checksums.txt
+          else
+            LC_ALL=C sort -k2,2 -u current.txt > packages/checksums.txt
+          fi
+          cat packages/checksums.txt
+
       # Both workflows write the same download table, so whichever finishes
       # first creates the release with the complete notes.
       - name: Read the version off the tag
@@ -379,12 +381,12 @@ jobs:
         with:
           files: |
             packages/*.msi
-            packages/checksums-*.txt
+            packages/checksums.txt
           body: |
             ## 下载
 
             主程序与桌面小工具**各是一个包**：可以只装主程序，也可以两个都装、分别升级。
-            每个架构另附 `checksums-*.txt`，可核对 SHA256。本版改了什么见
+            另附 `checksums.txt`（含 Linux 与 Windows 全部安装包），可核对 SHA256。本版改了什么见
             [CHANGELOG](https://github.com/wenyinos/DeepSeekBalanceMonitor/blob/rust-2.x/docs/CHANGELOG_zh.md)。
 
             **Linux**（Debian / Ubuntu 用 `.deb`，Fedora 系用 `.rpm`）
