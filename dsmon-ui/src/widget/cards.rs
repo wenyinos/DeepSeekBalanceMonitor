@@ -74,8 +74,8 @@ pub fn card(ui: &mut egui::Ui, look: &Look<'_>, contents: impl FnOnce(&mut egui:
         // their own surface instead of tinting the desktop.
         frame = frame.fill(look.palette.bg_hover);
     }
-    let inner_width = (ui.available_width() - 20.0).max(120.0);
     frame.show(ui, |ui| {
+        let inner_width = ui.available_width().max(120.0);
         ui.set_min_width(inner_width);
         ui.set_max_width(inner_width);
         contents(ui);
@@ -384,7 +384,7 @@ pub fn subscription(ui: &mut egui::Ui, look: &Look<'_>, platform: &Platform) {
     });
 }
 
-fn short_window_label<'a>(lang: &'a str, name_key: &str) -> &'a str {
+fn short_window_label(lang: &str, name_key: &str) -> &'static str {
     let key = match name_key {
         "window_5h" => "widget_win_5h",
         "window_weekly" => "widget_win_weekly",
@@ -471,34 +471,29 @@ pub fn activity_card(
 
         // Wrap tabs explicitly by measured pixel width rather than relying on
         // `horizontal_wrapped`, which lays out custom-sized rects past the edge.
-        let mut items: Vec<(Option<String>, &str, bool)> = Vec::with_capacity(plans.len() + 1);
-        items.push((None, tr(look.lang, "widget_tab_all"), chosen.is_none()));
-        for plan in &plans {
-            items.push((
-                Some(plan.account_id.clone()),
-                title(plan),
-                chosen == Some(plan.account_id.as_str()),
-            ));
-        }
-        struct TabEntry<'a> {
-            id: Option<String>,
-            label: &'a str,
-            selected: bool,
-            width: f32,
-        }
         let tab_gap = 4.0_f32;
         let mut rows: Vec<Vec<TabEntry<'_>>> = vec![Vec::new()];
         let mut row_x = 0.0_f32;
-        for (id, label, selected) in items {
-            let w = tab_width(ui, look, label).min(card_width);
-            let need = if rows.last().is_some_and(|r| r.is_empty()) {
-                w
+        for (id, label, selected) in
+            std::iter::once((None, tr(look.lang, "widget_tab_all"), chosen.is_none())).chain(
+                plans.iter().copied().map(|plan| {
+                    (
+                        Some(plan.account_id.clone()),
+                        title(plan),
+                        chosen == Some(plan.account_id.as_str()),
+                    )
+                }),
+            )
+        {
+            let width = tab_width(ui, look, label).min(card_width);
+            let need = if rows.last().is_some_and(Vec::is_empty) {
+                width
             } else {
-                tab_gap + w
+                tab_gap + width
             };
             if row_x + need > card_width && rows.last().is_some_and(|r| !r.is_empty()) {
                 rows.push(Vec::new());
-                row_x = w;
+                row_x = width;
             } else {
                 row_x += need;
             }
@@ -507,7 +502,7 @@ pub fn activity_card(
                     id,
                     label,
                     selected,
-                    width: w,
+                    width,
                 });
             }
         }
@@ -578,6 +573,13 @@ pub fn activity_card(
     });
 
     action
+}
+
+struct TabEntry<'a> {
+    id: Option<String>,
+    label: &'a str,
+    selected: bool,
+    width: f32,
 }
 
 fn tab_width(ui: &egui::Ui, look: &Look<'_>, text: &str) -> f32 {
@@ -871,15 +873,15 @@ fn status_line(ui: &mut egui::Ui, look: &Look<'_>, status: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dsmon_core::widget_api::{BalanceEntry, Day, Platform, Point, Rate, Spend, Window};
+    use dsmon_core::widget_api::{BalanceEntry, Point, Rate, Window};
 
     fn sample_platforms() -> Vec<Platform> {
         let mut days = Vec::new();
-        for offset in 0..35 {
+        for offset in 0_u32..35 {
             days.push(Day {
                 date: format!("2026-12-{:02}", (offset % 28) + 1),
                 used: f64::from((offset * 3) % 10),
-                weekday: (offset % 7) as u32,
+                weekday: offset % 7,
             });
         }
 
@@ -997,16 +999,16 @@ mod tests {
 
     #[test]
     fn cards_fit_locked_widget_widths_without_overflow() {
-        let context = egui::Context::default();
-        crate::fonts::install(&context);
         let custom = BTreeMap::new();
-        crate::theme::install(&context, Default::default(), &custom);
-        crate::theme::set_mode(&context, crate::theme::ThemeMode::Dark);
         let palette = crate::theme::Palette::new(egui::Theme::Dark, Default::default(), &custom);
         let platforms = sample_platforms();
 
-        for body_width in [352.0_f32, 292.0_f32] {
+        for body_width in [350.0_f32, 290.0_f32] {
             for lang in ["zh", "en"] {
+                let context = egui::Context::default();
+                crate::fonts::install(&context);
+                crate::theme::install(&context, Default::default(), &custom);
+                crate::theme::set_mode(&context, crate::theme::ThemeMode::Dark);
                 let look = Look {
                     palette: &palette,
                     lang,

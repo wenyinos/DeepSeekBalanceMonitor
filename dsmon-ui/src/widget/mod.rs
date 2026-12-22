@@ -308,9 +308,6 @@ impl eframe::App for Widget {
         };
         let mut action = None;
 
-        let panel_width = (ui.available_width() - PADDING * 2.0).max(200.0);
-        let panel_height = (ui.available_height() - PADDING * 2.0).max(120.0);
-
         egui::Frame::NONE
             .fill(panel)
             .corner_radius(CornerRadius::same(14))
@@ -326,6 +323,8 @@ impl eframe::App for Widget {
             .show(ui, |ui| {
                 // The panel *is* the window: it keeps the window's size rather
                 // than growing and shrinking with the cards inside it.
+                let panel_width = ui.available_width().max(200.0);
+                let panel_height = ui.available_height().max(120.0);
                 ui.set_min_size(egui::vec2(panel_width, panel_height));
                 ui.set_max_width(panel_width);
                 ui.vertical(|ui| {
