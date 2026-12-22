@@ -74,8 +74,10 @@ pub fn card(ui: &mut egui::Ui, look: &Look<'_>, contents: impl FnOnce(&mut egui:
         // their own surface instead of tinting the desktop.
         frame = frame.fill(look.palette.bg_hover);
     }
+    let inner_width = (ui.available_width() - 20.0).max(120.0);
     frame.show(ui, |ui| {
-        ui.set_width(ui.available_width());
+        ui.set_min_width(inner_width);
+        ui.set_max_width(inner_width);
         contents(ui);
     });
     ui.add_space(6.0);
@@ -102,11 +104,14 @@ pub fn balance_card(
         // the first card. The status rides beside the title instead of taking
         // a row of its own.
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(title(platform))
-                    .size(12.5)
-                    .strong()
-                    .color(look.palette.text_primary),
+            ui.add(
+                egui::Label::new(
+                    RichText::new(title(platform))
+                        .size(12.5)
+                        .strong()
+                        .color(look.palette.text_primary),
+                )
+                .truncate(),
             );
             if let Some(status) = &platform.service_status {
                 ui.add_space(4.0);
@@ -129,7 +134,10 @@ pub fn balance_card(
         // Row 2: the balance on the left; today's spend and the burn rate as
         // two compact lines on the right. A narrow panel drops the labels
         // rather than letting them collide.
+        let card_width = ui.available_width();
+        let compact = card_width < 300.0;
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
             if let Some(balance) = platform.balances.first() {
                 ui.label(
                     RichText::new(format_amount(balance.total_balance))
@@ -155,7 +163,6 @@ pub fn balance_card(
                 );
             }
 
-            let compact = ui.available_width() < 180.0;
             let rate = platform.rate.as_ref();
             let currency = rate
                 .map(|rate| rate.currency.as_str())
@@ -169,36 +176,53 @@ pub fn balance_card(
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.vertical(|ui| {
                     if let Some(spend) = spend {
-                        ui.label(
-                            RichText::new(if compact {
-                                format!("{} {}", format_amount(spend.amount), spend.currency)
-                            } else {
-                                format!(
-                                    "{} {} {}",
-                                    tr(look.lang, "widget_today_spend"),
-                                    format_amount(spend.amount),
-                                    spend.currency
-                                )
-                            })
-                            .size(9.5)
-                            .color(look.palette.text_secondary),
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(if compact {
+                                    format!("{} {}", format_amount(spend.amount), spend.currency)
+                                } else {
+                                    format!(
+                                        "{} {} {}",
+                                        tr(look.lang, "widget_today_spend"),
+                                        format_amount(spend.amount),
+                                        spend.currency
+                                    )
+                                })
+                                .size(9.5)
+                                .color(look.palette.text_secondary),
+                            )
+                            .truncate(),
                         );
                     }
                     match rate {
-                        Some(rate) => ui.label(
-                            RichText::new(format!(
-                                "{} /h {currency} · {} {}",
-                                format_amount(rate.hourly_rate),
-                                tr(look.lang, "estimated_remaining"),
-                                format_busy_hours(rate.busy_hours_left)
-                            ))
-                            .size(9.5)
-                            .color(look.palette.text_secondary),
-                        ),
-                        None => ui.label(
-                            RichText::new(tr(look.lang, "not_enough_data"))
+                        Some(rate) => ui.add(
+                            egui::Label::new(
+                                RichText::new(if compact {
+                                    format!(
+                                        "{} /h {currency} · {}",
+                                        format_amount(rate.hourly_rate),
+                                        format_busy_hours(rate.busy_hours_left)
+                                    )
+                                } else {
+                                    format!(
+                                        "{} /h {currency} · {} {}",
+                                        format_amount(rate.hourly_rate),
+                                        tr(look.lang, "estimated_remaining"),
+                                        format_busy_hours(rate.busy_hours_left)
+                                    )
+                                })
                                 .size(9.5)
                                 .color(look.palette.text_secondary),
+                            )
+                            .truncate(),
+                        ),
+                        None => ui.add(
+                            egui::Label::new(
+                                RichText::new(tr(look.lang, "not_enough_data"))
+                                    .size(9.5)
+                                    .color(look.palette.text_secondary),
+                            )
+                            .truncate(),
                         ),
                     };
                 });
@@ -219,11 +243,14 @@ pub fn balance_card(
 pub fn subscription(ui: &mut egui::Ui, look: &Look<'_>, platform: &Platform) {
     card(ui, look, |ui| {
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(title(platform))
-                    .size(12.5)
-                    .strong()
-                    .color(look.palette.text_primary),
+            ui.add(
+                egui::Label::new(
+                    RichText::new(title(platform))
+                        .size(12.5)
+                        .strong()
+                        .color(look.palette.text_primary),
+                )
+                .truncate(),
             );
             if let Some(status) = &platform.service_status {
                 ui.add_space(4.0);
@@ -245,54 +272,94 @@ pub fn subscription(ui: &mut egui::Ui, look: &Look<'_>, platform: &Platform) {
             return;
         }
 
-        for window in &platform.windows {
-            let row = ui.horizontal(|ui| {
-                ui.add_sized(
-                    [44.0, 18.0],
-                    egui::Label::new(
-                        RichText::new(tr(look.lang, &window.name_key))
-                            .size(10.0)
-                            .color(look.palette.text_secondary),
-                    ),
+        let row_width = ui.available_width();
+        let last_index = platform.windows.len().saturating_sub(1);
+        for (index, window) in platform.windows.iter().enumerate() {
+            // Paint each window into a fixed-width row rect so long names or
+            // decimal percentages (`93.34%`) can never push the card wider.
+            let (row_rect, response) =
+                ui.allocate_exact_size(egui::vec2(row_width, 18.0), egui::Sense::hover());
+            let has_reset = window.reset_in_sec > 0;
+            let label_w = 38.0_f32;
+            let gap = 6.0_f32;
+            let percent_w = 48.0_f32;
+            let reset_w = if has_reset { 44.0 } else { 0.0 };
+
+            let label_rect = egui::Rect::from_min_max(
+                row_rect.min,
+                egui::pos2(
+                    (row_rect.left() + label_w).min(row_rect.right()),
+                    row_rect.bottom(),
+                ),
+            );
+            let reset_left = row_rect.right() - reset_w;
+            let percent_right = if has_reset {
+                reset_left - gap
+            } else {
+                row_rect.right()
+            };
+            let percent_left = (percent_right - percent_w).max(label_rect.right() + gap);
+            let percent_rect = egui::Rect::from_min_max(
+                egui::pos2(percent_left, row_rect.top()),
+                egui::pos2(percent_right, row_rect.bottom()),
+            );
+
+            let bar_left = label_rect.right() + gap;
+            let bar_right = (percent_rect.left() - gap).max(bar_left + 12.0);
+            let bar_rect = egui::Rect::from_center_size(
+                egui::pos2((bar_left + bar_right) * 0.5, row_rect.center().y),
+                egui::vec2((bar_right - bar_left).max(0.0), 6.0),
+            );
+
+            ui.painter().with_clip_rect(label_rect).text(
+                egui::pos2(label_rect.left(), row_rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                short_window_label(look.lang, &window.name_key),
+                crate::fonts::ui_font(10.0),
+                look.palette.text_secondary,
+            );
+
+            if bar_rect.width() > 0.0 {
+                let radius = CornerRadius::same(3);
+                ui.painter()
+                    .rect_filled(bar_rect, radius, look.palette.bg_input);
+                let fraction = (window.usage_percent / 100.0).clamp(0.0, 1.0) as f32;
+                let filled = egui::Rect::from_min_size(
+                    bar_rect.min,
+                    egui::vec2(bar_rect.width() * fraction, bar_rect.height()),
                 );
-                let percent_width = 36.0;
-                let reset_width = if window.reset_in_sec > 0 { 46.0 } else { 0.0 };
-                let bar_width =
-                    (ui.available_width() - percent_width - reset_width - 8.0).max(20.0);
-                inline_progress(
-                    ui,
-                    look.palette,
-                    bar_width,
-                    (window.usage_percent / 100.0) as f32,
+                ui.painter().rect_filled(
+                    filled,
+                    radius,
                     usage_color(look.palette, window.usage_percent as f32),
                 );
-                ui.add_sized(
-                    [percent_width, 18.0],
-                    egui::Label::new(
-                        RichText::new(dsmon_core::history::format_percent(window.usage_percent))
-                            .font(FontId::new(
-                                12.0,
-                                egui::FontFamily::Name(DIGITS_FAMILY.into()),
-                            ))
-                            .color(look.palette.text_primary),
-                    ),
+            }
+
+            ui.painter().with_clip_rect(percent_rect).text(
+                egui::pos2(percent_rect.right(), row_rect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                dsmon_core::history::format_percent(window.usage_percent),
+                FontId::new(12.0, egui::FontFamily::Name(DIGITS_FAMILY.into())),
+                look.palette.text_primary,
+            );
+
+            if has_reset {
+                let reset_rect =
+                    egui::Rect::from_min_max(egui::pos2(reset_left, row_rect.top()), row_rect.max);
+                ui.painter().with_clip_rect(reset_rect).text(
+                    egui::pos2(reset_rect.right(), row_rect.center().y),
+                    egui::Align2::RIGHT_CENTER,
+                    format_reset_seconds(window.reset_in_sec),
+                    crate::fonts::ui_font(9.5),
+                    look.palette.text_secondary,
                 );
-                if window.reset_in_sec > 0 {
-                    ui.add_sized(
-                        [reset_width, 18.0],
-                        egui::Label::new(
-                            RichText::new(format_reset_seconds(window.reset_in_sec))
-                                .size(9.5)
-                                .color(look.palette.text_secondary),
-                        ),
-                    );
-                }
-            });
-            row.response.on_hover_text(format!(
+            }
+
+            response.on_hover_text(format!(
                 "{} · {}{}",
                 tr(look.lang, &window.name_key),
                 dsmon_core::history::format_percent(window.usage_percent),
-                if window.reset_in_sec > 0 {
+                if has_reset {
                     format!(
                         " · {} {}",
                         tr(look.lang, "widget_reset_label"),
@@ -302,7 +369,9 @@ pub fn subscription(ui: &mut egui::Ui, look: &Look<'_>, platform: &Platform) {
                     String::new()
                 }
             ));
-            ui.add_space(4.0);
+            if index < last_index {
+                ui.add_space(3.0);
+            }
         }
 
         if platform.kind == "package" && platform.windows.is_empty() {
@@ -315,22 +384,24 @@ pub fn subscription(ui: &mut egui::Ui, look: &Look<'_>, platform: &Platform) {
     });
 }
 
-/// A thin inline progress bar for the one-line window rows.
-fn inline_progress(
-    ui: &mut egui::Ui,
-    palette: &Palette,
-    width: f32,
-    fraction: f32,
-    colour: Color32,
-) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 8.0), egui::Sense::hover());
-    let radius = CornerRadius::same(4);
-    ui.painter().rect_filled(rect, radius, palette.bg_input);
-    let filled = egui::Rect::from_min_size(
-        rect.min,
-        egui::vec2(rect.width() * fraction.clamp(0.0, 1.0), rect.height()),
-    );
-    ui.painter().rect_filled(filled, radius, colour);
+fn short_window_label<'a>(lang: &'a str, name_key: &str) -> &'a str {
+    let key = match name_key {
+        "window_5h" => "widget_win_5h",
+        "window_weekly" => "widget_win_weekly",
+        "window_monthly" => "widget_win_monthly",
+        "window_total" => "widget_win_total",
+        "window_basic" => "widget_win_basic",
+        "window_on_demand" => "widget_win_on_demand",
+        "window_bonus" => "widget_win_bonus",
+        "window_unknown" => "widget_win_unknown",
+        other => other,
+    };
+    let text = tr(lang, key);
+    if text.is_empty() {
+        tr(lang, name_key)
+    } else {
+        text
+    }
 }
 
 /// The activity card: one grid, for every subscription or for one of them.
@@ -356,9 +427,11 @@ pub fn activity_card(
     let chosen = chosen.filter(|key| plans.iter().any(|plan| plan.account_id == *key));
 
     card(ui, look, |ui| {
-        let compact = ui.available_width() < 340.0;
+        let card_width = ui.available_width();
+        let compact = card_width < 300.0;
         let chart_width = if compact { 78.0 } else { 88.0 };
-        let left_width = (ui.available_width() - chart_width - 10.0).max(90.0);
+        let col_gap = 10.0_f32;
+        let left_width = (card_width - chart_width - col_gap).max(80.0);
         let merged = chosen.is_none().then(|| merged_days(platforms));
         let days: &[Day] = match chosen {
             Some(key) => plans
@@ -379,58 +452,116 @@ pub fn activity_card(
             .filter(|day| day.used > 0.0)
             .map(|day| day.date.get(5..10).unwrap_or(&day.date))
             .unwrap_or("-");
+
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(tr(look.lang, "widget_activity"))
+                    .size(10.5)
+                    .strong()
+                    .color(look.palette.text_primary),
+            );
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(tr(look.lang, "widget_activity_span"))
+                    .size(9.5)
+                    .color(look.palette.text_secondary),
+            );
+        });
+        ui.add_space(3.0);
+
+        // Wrap tabs explicitly by measured pixel width rather than relying on
+        // `horizontal_wrapped`, which lays out custom-sized rects past the edge.
+        let mut items: Vec<(Option<String>, &str, bool)> = Vec::with_capacity(plans.len() + 1);
+        items.push((None, tr(look.lang, "widget_tab_all"), chosen.is_none()));
+        for plan in &plans {
+            items.push((
+                Some(plan.account_id.clone()),
+                title(plan),
+                chosen == Some(plan.account_id.as_str()),
+            ));
+        }
+        let tab_gap = 4.0_f32;
+        let mut rows: Vec<Vec<(Option<String>, &str, bool, f32)>> = vec![Vec::new()];
+        let mut row_x = 0.0_f32;
+        for (id, label, selected) in items {
+            let w = tab_width(ui, look, label).min(card_width);
+            let need = if rows.last().is_some_and(|r| r.is_empty()) {
+                w
+            } else {
+                tab_gap + w
+            };
+            if row_x + need > card_width && rows.last().is_some_and(|r| !r.is_empty()) {
+                rows.push(Vec::new());
+                row_x = w;
+            } else {
+                row_x += need;
+            }
+            if let Some(last_row) = rows.last_mut() {
+                last_row.push((id, label, selected, w));
+            }
+        }
+        let row_count = rows.len();
+        for (row_index, tab_row) in rows.into_iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(tab_gap, 3.0);
+                for (id, label, selected, w) in tab_row {
+                    let response = tab(ui, look, label, selected, w);
+                    if response.clicked() {
+                        action = Some(Action::ShowActivity(id));
+                    }
+                    response.on_hover_text(label);
+                }
+            });
+            if row_index + 1 < row_count {
+                ui.add_space(2.0);
+            }
+        }
+        ui.add_space(4.0);
+
         ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
             ui.allocate_ui_with_layout(
                 egui::vec2(left_width, 0.0),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(tr(look.lang, "widget_activity"))
-                                .size(10.5)
-                                .strong()
-                                .color(look.palette.text_primary),
-                        );
-                        ui.add_space(2.0);
-                        ui.label(
-                            RichText::new(tr(look.lang, "widget_activity_span"))
-                                .size(9.5)
-                                .color(look.palette.text_secondary),
-                        );
-                    });
-                    ui.add_space(2.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-                        if tab(ui, look, tr(look.lang, "widget_tab_all"), chosen.is_none())
-                            .clicked()
-                        {
-                            action = Some(Action::ShowActivity(None));
-                        }
-                        for plan in &plans {
-                            let selected = chosen == Some(plan.account_id.as_str());
-                            let label = title(plan);
-                            let response = tab(ui, look, label, selected);
-                            if response.clicked() {
-                                action = Some(Action::ShowActivity(Some(plan.account_id.clone())));
-                            }
-                            response.on_hover_text(label);
-                        }
-                    });
-                    ui.add_space(2.0);
+                    ui.set_min_width(left_width);
+                    ui.set_max_width(left_width);
                     ui.label(
                         RichText::new(format!(
-                            "{} {}/35d · {} {}",
-                            tr(look.lang, "widget_activity_active"),
-                            active,
-                            tr(look.lang, "widget_activity_peak"),
-                            peak
+                            "{} {active}/35d",
+                            tr(look.lang, "widget_activity_active")
                         ))
-                        .size(9.5)
+                        .size(10.0)
                         .color(look.palette.text_secondary),
                     );
+                    ui.label(
+                        RichText::new(format!("{} {peak}", tr(look.lang, "widget_activity_peak")))
+                            .size(10.0)
+                            .color(look.palette.text_secondary),
+                    );
+                    ui.add_space(6.0);
+                    let (legend_rect, _) = ui.allocate_exact_size(
+                        egui::vec2(5.0 * 7.0 + 4.0 * 3.0, 7.0),
+                        egui::Sense::hover(),
+                    );
+                    let colours = [
+                        look.palette.bg_input,
+                        look.palette.accent.gamma_multiply(0.22),
+                        look.palette.accent.gamma_multiply(0.42),
+                        look.palette.accent.gamma_multiply(0.68),
+                        look.palette.accent,
+                    ];
+                    for (step, colour) in colours.into_iter().enumerate() {
+                        let cell = egui::Rect::from_min_size(
+                            legend_rect.min + egui::vec2(step as f32 * 10.0, 0.0),
+                            egui::vec2(7.0, 7.0),
+                        );
+                        ui.painter()
+                            .rect_filled(cell, CornerRadius::same(2), colour);
+                    }
                 },
             );
-            ui.add_space(8.0);
+            ui.add_space(col_gap);
             charts::activity_grid(ui, look.palette, days, compact);
         });
     });
@@ -438,17 +569,26 @@ pub fn activity_card(
     action
 }
 
-/// One of the activity card's tabs. The chosen one is filled, so which grid is
-/// on screen is readable without reading the labels twice.
-fn tab(ui: &mut egui::Ui, look: &Look<'_>, text: &str, selected: bool) -> egui::Response {
-    let font = crate::fonts::ui_font(10.0);
-    let width = ui
-        .painter()
-        .layout_no_wrap(text.to_owned(), font.clone(), look.palette.text_primary)
+fn tab_width(ui: &egui::Ui, look: &Look<'_>, text: &str) -> f32 {
+    let font = crate::fonts::ui_font(9.5);
+    ui.painter()
+        .layout_no_wrap(text.to_owned(), font, look.palette.text_primary)
         .size()
         .x
-        + 20.0;
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 20.0), egui::Sense::click());
+        + 12.0
+}
+
+/// One of the activity card's tabs. The chosen one is filled, so which grid is
+/// on screen is readable without reading the labels twice.
+fn tab(
+    ui: &mut egui::Ui,
+    look: &Look<'_>,
+    text: &str,
+    selected: bool,
+    width: f32,
+) -> egui::Response {
+    let font = crate::fonts::ui_font(9.5);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 18.0), egui::Sense::click());
 
     let fill = if selected {
         look.palette.accent
@@ -457,18 +597,20 @@ fn tab(ui: &mut egui::Ui, look: &Look<'_>, text: &str, selected: bool) -> egui::
     } else {
         Color32::TRANSPARENT
     };
-    ui.painter().rect_filled(rect, CornerRadius::same(10), fill);
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        text,
-        font,
-        if selected {
-            crate::theme::readable_on(look.palette.accent)
-        } else {
-            look.palette.text_secondary
-        },
-    );
+    ui.painter().rect_filled(rect, CornerRadius::same(9), fill);
+    ui.painter()
+        .with_clip_rect(rect.shrink2(egui::vec2(4.0, 0.0)))
+        .text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            text,
+            font,
+            if selected {
+                crate::theme::readable_on(look.palette.accent)
+            } else {
+                look.palette.text_secondary
+            },
+        );
     response
 }
 
@@ -713,4 +855,209 @@ fn status_line(ui: &mut egui::Ui, look: &Look<'_>, status: &str) {
                 .color(look.palette.text_primary),
         );
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dsmon_core::widget_api::{BalanceEntry, Day, Platform, Point, Rate, Spend, Window};
+
+    fn sample_platforms() -> Vec<Platform> {
+        let mut days = Vec::new();
+        for offset in 0..35 {
+            days.push(Day {
+                date: format!("2026-12-{:02}", (offset % 28) + 1),
+                used: f64::from((offset * 3) % 10),
+                weekday: (offset % 7) as u32,
+            });
+        }
+
+        vec![
+            Platform {
+                key: "deepseek".to_owned(),
+                account_id: "deepseek".to_owned(),
+                account_name: "DeepSeek".to_owned(),
+                display: "DeepSeek".to_owned(),
+                kind: "payg".to_owned(),
+                balances: vec![BalanceEntry {
+                    currency: "CNY".to_owned(),
+                    total_balance: 1234.56,
+                    topped_up_balance: 1200.0,
+                    granted_balance: 34.56,
+                }],
+                rate: Some(Rate {
+                    hourly_rate: 12.34,
+                    busy_hours_left: 100.0,
+                    currency: "CNY".to_owned(),
+                }),
+                windows: Vec::new(),
+                service_status: Some("none".to_owned()),
+                series: vec![Point { t: 1, v: 1240.0 }, Point { t: 2, v: 1234.56 }],
+                daily: Vec::new(),
+                today_spend: Some(Spend {
+                    platform: "deepseek".to_owned(),
+                    account_id: "deepseek".to_owned(),
+                    currency: "CNY".to_owned(),
+                    amount: 56.78,
+                }),
+            },
+            Platform {
+                key: "opencode_go".to_owned(),
+                account_id: "opencode_go".to_owned(),
+                account_name: "OpenCode Go".to_owned(),
+                display: "OpenCode Go".to_owned(),
+                kind: "package".to_owned(),
+                balances: Vec::new(),
+                rate: None,
+                windows: vec![
+                    Window {
+                        name_key: "window_5h".to_owned(),
+                        usage_percent: 42.5,
+                        reset_in_sec: 7200,
+                    },
+                    Window {
+                        name_key: "window_weekly".to_owned(),
+                        usage_percent: 86.0,
+                        reset_in_sec: 86400,
+                    },
+                ],
+                service_status: None,
+                series: Vec::new(),
+                daily: days.clone(),
+                today_spend: None,
+            },
+            Platform {
+                key: "codearts".to_owned(),
+                account_id: "codearts".to_owned(),
+                account_name: "Huawei CodeArts".to_owned(),
+                display: "Huawei CodeArts".to_owned(),
+                kind: "package".to_owned(),
+                balances: Vec::new(),
+                rate: None,
+                windows: vec![
+                    Window {
+                        name_key: "window_total".to_owned(),
+                        usage_percent: 93.34,
+                        reset_in_sec: 0,
+                    },
+                    Window {
+                        name_key: "window_basic".to_owned(),
+                        usage_percent: 56.36,
+                        reset_in_sec: 0,
+                    },
+                    Window {
+                        name_key: "window_bonus".to_owned(),
+                        usage_percent: 100.0,
+                        reset_in_sec: 0,
+                    },
+                ],
+                service_status: None,
+                series: Vec::new(),
+                daily: days.clone(),
+                today_spend: None,
+            },
+            Platform {
+                key: "codearts".to_owned(),
+                account_id: "codearts-2".to_owned(),
+                account_name: "Huawei CodeArts-2".to_owned(),
+                display: "Huawei CodeArts".to_owned(),
+                kind: "package".to_owned(),
+                balances: Vec::new(),
+                rate: None,
+                windows: vec![
+                    Window {
+                        name_key: "window_total".to_owned(),
+                        usage_percent: 85.27,
+                        reset_in_sec: 0,
+                    },
+                    Window {
+                        name_key: "window_on_demand".to_owned(),
+                        usage_percent: 71.08,
+                        reset_in_sec: 0,
+                    },
+                ],
+                service_status: None,
+                series: Vec::new(),
+                daily: days,
+                today_spend: None,
+            },
+        ]
+    }
+
+    #[test]
+    fn cards_fit_locked_widget_widths_without_overflow() {
+        let context = egui::Context::default();
+        crate::fonts::install(&context);
+        let custom = BTreeMap::new();
+        crate::theme::install(&context, Default::default(), &custom);
+        crate::theme::set_mode(&context, crate::theme::ThemeMode::Dark);
+        let palette = crate::theme::Palette::new(egui::Theme::Dark, Default::default(), &custom);
+        let platforms = sample_platforms();
+
+        for body_width in [352.0_f32, 292.0_f32] {
+            for lang in ["zh", "en"] {
+                let look = Look {
+                    palette: &palette,
+                    lang,
+                    opacity: 0.9,
+                    show_trend: true,
+                };
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(body_width, 900.0),
+                    )),
+                    ..Default::default()
+                };
+                let mut measured_width = 0.0_f32;
+                for _ in 0..2 {
+                    let mut output = context.run_ui(input.clone(), |ui| {
+                        ui.set_min_width(body_width);
+                        ui.set_max_width(body_width);
+                        for platform in &platforms {
+                            ui.push_id(&platform.account_id, |ui| {
+                                if platform.kind == "payg" {
+                                    balance_card(
+                                        ui,
+                                        &look,
+                                        platform,
+                                        7,
+                                        true,
+                                        platform.today_spend.as_ref(),
+                                    );
+                                } else {
+                                    subscription(ui, &look, platform);
+                                }
+                            });
+                        }
+                        activity_card(ui, &look, &platforms, None);
+                        measured_width = ui.min_rect().width();
+                    });
+                    output.textures_delta.clear();
+                }
+                assert!(
+                    measured_width <= body_width + 0.5,
+                    "overflow at body_width={body_width} lang={lang}: measured={measured_width}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn short_window_labels_answer_every_catalog_key() {
+        for lang in ["zh", "en"] {
+            for key in [
+                "window_5h",
+                "window_weekly",
+                "window_monthly",
+                "window_total",
+                "window_basic",
+                "window_on_demand",
+                "window_bonus",
+                "window_unknown",
+            ] {
+                assert!(!short_window_label(lang, key).is_empty());
+            }
+        }
+    }
 }

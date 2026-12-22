@@ -308,6 +308,9 @@ impl eframe::App for Widget {
         };
         let mut action = None;
 
+        let panel_width = (ui.available_width() - PADDING * 2.0).max(200.0);
+        let panel_height = (ui.available_height() - PADDING * 2.0).max(120.0);
+
         egui::Frame::NONE
             .fill(panel)
             .corner_radius(CornerRadius::same(14))
@@ -323,21 +326,28 @@ impl eframe::App for Widget {
             .show(ui, |ui| {
                 // The panel *is* the window: it keeps the window's size rather
                 // than growing and shrinking with the cards inside it.
-                ui.set_min_size(ui.available_size());
+                ui.set_min_size(egui::vec2(panel_width, panel_height));
+                ui.set_max_width(panel_width);
                 ui.vertical(|ui| {
-                    if let Some(pressed) = self.header(ui, &look, live) {
+                    ui.set_max_width(panel_width);
+                    if let Some(pressed) = self.header(ui, &look, live, panel_width) {
                         self.pressed(pressed, ui.ctx());
                     }
                     // The title bar and the footer stay put; only the cards
                     // scroll, so the panel keeps its shape at any size.
                     let body_height = (ui.available_height() - FOOTER).max(0.0);
                     egui::ScrollArea::vertical()
+                        .max_width(panel_width)
                         .max_height(body_height)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
+                            // Reserve room on the right for the scrollbar so cards never clip or overlap it.
+                            let body_width = (panel_width - 8.0).max(160.0);
+                            ui.set_min_width(body_width);
+                            ui.set_max_width(body_width);
                             action = self.body(ui, &look, payload.as_ref(), range, live);
                         });
-                    self.footer(ui, &look, payload.as_ref(), live.connected);
+                    self.footer(ui, &look, payload.as_ref(), live.connected, panel_width);
                 });
             });
 
@@ -363,14 +373,14 @@ impl Widget {
         ui: &mut egui::Ui,
         look: &cards::Look<'_>,
         live: Live,
+        width: f32,
     ) -> Option<&'static str> {
         // No `Sense::drag()` here on purpose. A drag region under the buttons
         // takes the press for itself — egui hands an overlapping press to the
         // drag — so the buttons never see a click. The window is moved from the
         // edges instead (see [`Widget::drag_edges`]), and this row senses
         // nothing at all.
-        let (rect, _) =
-            ui.allocate_exact_size(egui::vec2(ui.available_width(), HEADER), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, HEADER), Sense::hover());
 
         let centre = rect.center().y;
         for (index, (ax, ay)) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)]
@@ -575,15 +585,17 @@ impl Widget {
                         if group.len() > 1 {
                             ui.add_space(2.0);
                             ui.horizontal(|ui| {
-                                let arrow = if folded { "▸" } else { "▾" };
-                                if ui.small_button(arrow).clicked() {
+                                if fold_button(ui, look.palette, folded).clicked() {
                                     toggle = Some(key.clone());
                                 }
-                                ui.label(
-                                    RichText::new(&group[0].display)
-                                        .size(11.5)
-                                        .strong()
-                                        .color(look.palette.text_secondary),
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&group[0].display)
+                                            .size(11.5)
+                                            .strong()
+                                            .color(look.palette.text_secondary),
+                                    )
+                                    .truncate(),
                                 );
                                 ui.label(
                                     RichText::new(group.len().to_string())
@@ -631,10 +643,13 @@ impl Widget {
                                             highest
                                         )
                                     };
-                                    ui.label(
-                                        RichText::new(summary)
-                                            .size(10.0)
-                                            .color(look.palette.text_secondary),
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(summary)
+                                                .size(10.0)
+                                                .color(look.palette.text_secondary),
+                                        )
+                                        .truncate(),
                                     );
                                 }
                             });
@@ -695,9 +710,9 @@ impl Widget {
         look: &cards::Look<'_>,
         payload: Option<&Payload>,
         connected: bool,
+        width: f32,
     ) {
-        let (rect, _) =
-            ui.allocate_exact_size(egui::vec2(ui.available_width(), FOOTER), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, FOOTER), Sense::hover());
         let centre = rect.center().y;
         let (dot, left) = if connected {
             (look.palette.positive, tr(look.lang, "widget_connected"))
@@ -735,9 +750,9 @@ impl Widget {
         );
 
         // The middle column says where the numbers come from while they are
-        // live, and how old they are when they are not. A narrow panel drops it
-        // rather than letting the three columns overlap.
-        if rect.width() >= 340.0 {
+        // live, and how old they are when they are not. A standard or narrow
+        // panel (<= 360pt inner width) drops it so the ends never collide.
+        if rect.width() >= 380.0 {
             let middle = if connected {
                 tr(look.lang, "widget_source").to_owned()
             } else if last.is_empty() {
@@ -754,6 +769,35 @@ impl Widget {
             );
         }
     }
+}
+
+/// Draws a vector fold triangle so missing glyph boxes never appear.
+fn fold_button(ui: &mut egui::Ui, palette: &Palette, folded: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), Sense::click());
+    if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), wash(palette));
+    }
+    let c = rect.center();
+    let points = if folded {
+        vec![
+            egui::pos2(c.x - 2.5, c.y - 4.0),
+            egui::pos2(c.x + 3.5, c.y),
+            egui::pos2(c.x - 2.5, c.y + 4.0),
+        ]
+    } else {
+        vec![
+            egui::pos2(c.x - 4.0, c.y - 2.5),
+            egui::pos2(c.x + 4.0, c.y - 2.5),
+            egui::pos2(c.x, c.y + 3.5),
+        ]
+    };
+    ui.painter().add(egui::Shape::convex_polygon(
+        points,
+        palette.text_secondary,
+        Stroke::NONE,
+    ));
+    response
 }
 
 include!("chrome.rs");
