@@ -368,14 +368,38 @@ jobs:
       - name: List them
         run: ls -l packages
 
-      # The body — the download table — belongs to the Linux workflow, which
-      # writes it whole. This one must not touch it: `generate_release_notes`
-      # would replace whatever is there with GitHub's own list, and which of the
-      # two workflows finishes last is not something either of them decides.
+      # Both workflows write the same download table, so whichever finishes
+      # first creates the release with the complete notes.
+      - name: Read the version off the tag
+        id: version
+        run: echo "value=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
       - name: Publish release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: |
             packages/*.msi
             packages/checksums-*.txt
+          body: |
+            ## 下载
+
+            主程序与桌面小工具**各是一个包**：可以只装主程序，也可以两个都装、分别升级。
+            每个架构另附 `checksums-*.txt`，可核对 SHA256。本版改了什么见
+            [CHANGELOG](https://github.com/wenyinos/DeepSeekBalanceMonitor/blob/rust-2.x/docs/CHANGELOG_zh.md)。
+
+            **Linux**（Debian / Ubuntu 用 `.deb`，Fedora 系用 `.rpm`）
+
+            | 架构 | 主程序 | 桌面小工具 |
+            |---|---|---|
+            | amd64 / x86-64 | [.deb](https://github.com/wenyinos/DeepSeekBalanceMonitor/releases/download/${{ github.ref_name }}/deepseek-balance-monitor_${{ steps.version.outputs.value }}_amd64.deb) · [.rpm](https://github.com/wenyinos/DeepSeekBalanceMonitor/releases/download/${{ github.ref_name }}/deepseek-balance-monitor-${{ steps.version.outputs.value }}-1.x86_64.rpm) | [.deb](https://github.com/wenyinos/DeepSeekBalanceMonitor/releases/download/${{ github.ref_name }}/deepseek-balance-monitor-widget_${{ steps.version.outputs.value }}_amd64.deb) · [.rpm](https://github.com/wenyinos/DeepSeekBalanceMonitor/releases/download/${{ github.ref_name }}/deepseek-balance-monitor-widget-${{ steps.version.outputs.value }}-1.x86_64.rpm) |
+            | arm64 / aarch64 | [.deb](https://github.com/wenyinos/DeepSeekBalanceMonitor/releases/download/${{ github.ref_name }}/deepseek-balance-monitor_${{ steps.version.outputs.value }}_arm64.deb) · [.rpm](https://github.com/wenyinos/DeepSeekBalanceMonitor/releases/download/${{ github.ref_name }}/deepseek-balance-monitor-${{ steps.version.outputs.value }}-1.aarch64.rpm) | [.deb](https://github.com/wenyinos/DeepSeekBalanceMonitor/releases/download/${{ github.ref_name }}/deepseek-balance-monitor-widget_${{ steps.version.outputs.value }}_arm64.deb) · [.rpm](https://github.com/wenyinos/DeepSeekBalanceMonitor/releases/download/${{ github.ref_name }}/deepseek-balance-monitor-widget-${{ steps.version.outputs.value }}-1.aarch64.rpm) |
+
+            **Windows**（MSI 安装包）
+
+            | 架构 | 主程序 | 桌面小工具 |
+            |---|---|---|
+            | x64 | [.msi](https://github.com/wenyinos/DeepSeekBalanceMonitor/releases/download/${{ github.ref_name }}/deepseek-balance-monitor-${{ steps.version.outputs.value }}-windows-x64.msi) | [.msi](https://github.com/wenyinos/DeepSeekBalanceMonitor/releases/download/${{ github.ref_name }}/deepseek-balance-monitor-widget-${{ steps.version.outputs.value }}-windows-x64.msi) |
+            | arm64 | [.msi](https://github.com/wenyinos/DeepSeekBalanceMonitor/releases/download/${{ github.ref_name }}/deepseek-balance-monitor-${{ steps.version.outputs.value }}-windows-arm64.msi) | [.msi](https://github.com/wenyinos/DeepSeekBalanceMonitor/releases/download/${{ github.ref_name }}/deepseek-balance-monitor-widget-${{ steps.version.outputs.value }}-windows-arm64.msi) |
+
+            小工具装好后由托盘菜单「显示/隐藏桌面小工具」开关，也可以从开始菜单直接打开。
           overwrite_files: true
