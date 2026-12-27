@@ -68,8 +68,14 @@ pub struct State {
     pub new_sk: String,
     /// Folder typed into the restore field.
     pub restore_path: String,
-    /// Feedback shown under the cards.
+    /// Feedback shown in the credentials card.
     pub notice: Option<String>,
+    /// Feedback shown next to the add-account fields.
+    pub add_notice: Option<String>,
+    /// Feedback shown in the general card.
+    pub general_notice: Option<String>,
+    /// Feedback shown in the data card.
+    pub data_notice: Option<String>,
     /// Set while an erase is waiting for a second click.
     pub pending_clear: bool,
     /// Whether the confirmation was raised by the page's main Save button, so
@@ -99,6 +105,9 @@ impl State {
             new_sk: String::new(),
             restore_path: String::new(),
             notice: None,
+            add_notice: None,
+            general_notice: None,
+            data_notice: None,
             pending_clear: false,
             pending_clear_save: false,
             configured,
@@ -149,13 +158,6 @@ pub fn show(
         }
         if ui.button(view.text("cancel")).clicked() {
             action = Some(Action::Cancel);
-        }
-        if let Some(notice) = &state.notice {
-            ui.label(
-                RichText::new(notice)
-                    .color(view.palette.text_secondary)
-                    .size(12.0),
-            );
         }
     });
 
@@ -214,6 +216,13 @@ fn credentials_card(
         });
 
         ui.add_space(4.0);
+        if let Some(notice) = &state.notice {
+            ui.label(
+                RichText::new(notice)
+                    .color(palette.text_secondary)
+                    .size(12.0),
+            );
+        }
         ui.label(
             RichText::new(view.text("keys_hint"))
                 .color(palette.text_secondary)
@@ -407,7 +416,7 @@ fn account_row(
             &mut account.show_in_widget,
             view.text("widget_show_account"),
         );
-        if ui.small_button("✕").clicked() {
+        if ui.small_button("×").clicked() {
             *remove = Some(index);
         }
     });
@@ -446,6 +455,24 @@ fn codearts_secret(ak: &str, sk: &str) -> Option<String> {
     } else {
         Some(format!("{ak}\n{sk}"))
     }
+}
+
+/// The account that already uses `secret`, whether it is stored or still only
+/// in the draft. Adding the same key twice would poll one account twice and
+/// split its history.
+fn duplicate_account(state: &State, secret: &str) -> Option<String> {
+    state
+        .draft
+        .accounts
+        .iter()
+        .find(|account| {
+            matches!(state.keys.get(&account.id), Some(existing) if existing == secret)
+                || matches!(
+                    storage::read_secret(&account.id),
+                    Ok(Some(existing)) if existing == secret
+                )
+        })
+        .map(|account| account.label())
 }
 
 /// The row that adds another account of one mode.
@@ -514,40 +541,51 @@ fn add_account_row(
                 state.new_sk.trim().to_owned(),
             );
             if codearts && ak.is_empty() != sk.is_empty() {
-                state.notice = Some(view.text("codearts_needs_both").to_owned());
+                state.add_notice = Some(view.text("codearts_needs_both").to_owned());
             } else {
-                let id = dsmon_core::accounts::new_id(&state.draft);
-                let name = dsmon_core::accounts::next_name(&state.draft, &chosen);
-                state
-                    .draft
-                    .accounts
-                    .push(dsmon_core::config::AccountConfig {
-                        id: id.clone(),
-                        platform: chosen.clone(),
-                        name,
-                        billing_day: None,
-                        show_in_widget: true,
-                        alert_enabled: true,
-                        alert_threshold: 0.0,
-                        monthly_budget: 0.0,
-                    });
                 let secret = if codearts {
                     codearts_secret(&ak, &sk)
                 } else {
                     Some(state.new_key.trim().to_owned()).filter(|value| !value.is_empty())
                 };
-                if let Some(secret) = secret {
-                    state.keys.insert(id.clone(), secret);
-                    if codearts {
-                        state.codearts_keys.insert(id, (ak, sk));
+                let duplicate = secret
+                    .as_deref()
+                    .and_then(|secret| duplicate_account(state, secret));
+                if let Some(other) = duplicate {
+                    state.add_notice = Some(format!("{} {other}", view.text("duplicate_key")));
+                } else {
+                    let id = dsmon_core::accounts::new_id(&state.draft);
+                    let name = dsmon_core::accounts::next_name(&state.draft, &chosen);
+                    state
+                        .draft
+                        .accounts
+                        .push(dsmon_core::config::AccountConfig {
+                            id: id.clone(),
+                            platform: chosen.clone(),
+                            name,
+                            billing_day: None,
+                            show_in_widget: true,
+                            alert_enabled: true,
+                            alert_threshold: 0.0,
+                            monthly_budget: 0.0,
+                        });
+                    if let Some(secret) = secret {
+                        state.keys.insert(id.clone(), secret);
+                        if codearts {
+                            state.codearts_keys.insert(id, (ak, sk));
+                        }
                     }
+                    state.add_notice = None;
+                    state.new_key.clear();
+                    state.new_ak.clear();
+                    state.new_sk.clear();
                 }
-                state.new_key.clear();
-                state.new_ak.clear();
-                state.new_sk.clear();
             }
         }
     });
+    if let Some(notice) = &state.add_notice {
+        ui.label(RichText::new(notice).color(palette.destructive).size(12.0));
+    }
     state.new_platforms.insert(heading.to_owned(), chosen);
 }
 
@@ -618,6 +656,13 @@ fn general_card(
             .changed()
         {
             *action = Some(Action::AutoStart(state.draft.auto_start));
+        }
+        if let Some(notice) = &state.general_notice {
+            ui.label(
+                RichText::new(notice)
+                    .color(palette.text_secondary)
+                    .size(12.0),
+            );
         }
         ui.add_space(4.0);
 
@@ -811,6 +856,14 @@ fn data_card(ui: &mut egui::Ui, view: &View<'_>, state: &mut State, action: &mut
         ui.add_space(4.0);
         if ui.button(view.text("import_legacy")).clicked() {
             *action = Some(Action::ImportLegacy);
+        }
+        if let Some(notice) = &state.data_notice {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(notice)
+                    .color(palette.text_secondary)
+                    .size(12.0),
+            );
         }
     });
 }

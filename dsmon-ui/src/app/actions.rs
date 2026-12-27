@@ -121,6 +121,7 @@ impl App {
         self.stored_accounts = stored_accounts(&self.config);
         self.settings.keys.clear();
         self.settings.codearts_keys.clear();
+        self.settings.add_notice = None;
         self.settings.pending_clear = false;
         self.settings.pending_clear_save = false;
 

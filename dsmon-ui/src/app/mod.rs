@@ -206,7 +206,7 @@ impl App {
         let stored_accounts = stored_accounts(&config);
         let mut settings = views::settings::State::new(config.clone(), configured.clone());
         if let Err(error) = &start_up {
-            settings.notice = Some(format!(
+            settings.general_notice = Some(format!(
                 "{} {error}",
                 tr(&config.ui_language, "auto_start_failed")
             ));
@@ -321,7 +321,8 @@ impl App {
             dsmon_core::autostart::Program::Application,
             self.config.auto_start,
         ) {
-            self.settings.notice = Some(format!("{} {error}", tr(&lang, "auto_start_failed")));
+            self.settings.general_notice =
+                Some(format!("{} {error}", tr(&lang, "auto_start_failed")));
         }
     }
 
@@ -344,7 +345,7 @@ impl App {
     fn clear_old_data(&mut self) {
         let lang = self.config.ui_language.clone();
         let days = self.settings.draft.retention_days;
-        self.settings.notice = Some(match storage::clear_older_than(days) {
+        self.settings.data_notice = Some(match storage::clear_older_than(days) {
             Ok(cleared) => crate::i18n::cleared_notice(
                 &lang,
                 cleared.balance_rows + cleared.subscription_rows,
@@ -360,7 +361,7 @@ impl App {
     /// Copies the earlier build's data in, without touching its database.
     fn import_from_legacy(&mut self) {
         let lang = self.config.ui_language.clone();
-        self.settings.notice = Some(match storage::import_from_legacy() {
+        self.settings.data_notice = Some(match storage::import_from_legacy() {
             Ok(summary) => {
                 let mut notice = format!(
                     "{} {} {} · {} {}",
@@ -405,7 +406,7 @@ impl App {
     fn backup_now(&mut self) {
         let lang = self.config.ui_language.clone();
         let parent = backup_parent(&self.settings.draft.export_path);
-        self.settings.notice = Some(match storage::backup_now(&parent) {
+        self.settings.data_notice = Some(match storage::backup_now(&parent) {
             Ok(path) => format!("{} {}", tr(&lang, "backup_done"), path.display()),
             Err(error) => error,
         });
@@ -414,10 +415,11 @@ impl App {
     /// Validates a backup folder and leaves it for the next start.
     fn restore_from(&mut self, path: &str) {
         let lang = self.config.ui_language.clone();
-        self.settings.notice = Some(match storage::request_restore(std::path::Path::new(path)) {
-            Ok(()) => tr(&lang, "restore_requested").to_owned(),
-            Err(error) => error,
-        });
+        self.settings.data_notice =
+            Some(match storage::request_restore(std::path::Path::new(path)) {
+                Ok(()) => tr(&lang, "restore_requested").to_owned(),
+                Err(error) => error,
+            });
     }
 
     /// Writes the visible records to a CSV file.
