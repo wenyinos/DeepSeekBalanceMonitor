@@ -35,7 +35,9 @@ clippy gate.
 account for `inner_margin` plus stroke width, package windows use fixed-column rows with short
 labels, the activity card wraps account tabs by measured pixel width above a two-column stats,
 legend and 7×5 heat map layout, platform group fold arrows are drawn as vectors, and both release
-workflows now write the same complete release notes.
+workflows now write the same complete release notes. It also tightens credential feedback: a new
+account whose key already belongs to another account is refused next to the AK/SK fields, and
+settings notices appear in the card that produced them.
 
 ![Overview and desktop widget](assets/preview_overview.png)
 

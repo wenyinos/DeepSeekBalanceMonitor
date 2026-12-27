@@ -2,10 +2,15 @@
 
 All notable changes to DeepSeek Balance Monitor are documented here.
 
-## Rust v2.4.7 (2026-12-22)
+## Rust v2.4.7 (2026-12-28)
 
 ### Fixed
 
+- **Credential feedback**: adding an account now checks the key against every stored and
+  in-progress account first; a duplicate is refused in place, under the AK/SK fields, instead of
+  being added as an unsaved row and rejected only when the page is saved. Settings notices moved
+  from the bottom of the page to the card that produced them, and the account delete button uses
+  `×` instead of `✕`, which some system fonts render as a missing-glyph box.
 - **Desktop widget locked-width overflow**: both the outer panel and every card now size from
   `ui.available_width()` inside `Frame::show` (accounting for `inner_margin` and the 1 px stroke),
   `ScrollArea` caps its max width and reserves 8 px for the scrollbar, and card titles, balance
