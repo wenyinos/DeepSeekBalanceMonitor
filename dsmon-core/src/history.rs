@@ -472,7 +472,7 @@ pub fn availability_percent(spans: &[StatusSpan]) -> Option<f64> {
         .map(|span| span.readings)
         .sum();
 
-    (readable > 0).then(|| healthy as f64 / readable as f64 * 100.0)
+    (readable > 0).then_some(healthy as f64 / readable as f64 * 100.0)
 }
 
 /// The pace of one quota window, from the readings logged inside its cycle.
