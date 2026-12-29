@@ -6,30 +6,12 @@ both platforms.
 
 [中文版](README_zh.md)
 
-**2.4.1** switched both windows to the glow (OpenGL) renderer: the wgpu backend eframe 0.36
-defaults to runs on D3D12 and cost each process about 300 MB of working set on Windows. Set
-`DSMON_RENDERER=wgpu` to fall back on machines without usable OpenGL (remote desktops, some
-virtual machines).
-
-**2.4.2** adds Huawei Cloud CodeArts. Enter only its AK and SK on the settings page; the
-subscription card shows the total, basic, on-demand and bonus credit buckets. The request is
-signed locally with `SDK-HMAC-SHA256` — no local proxy, environment variable or separate login
-is involved. The desktop widget reads the same payload, so the same buckets appear there.
-
-**2.4.3** reads OpenCode Go's quota from the Console's own Go status endpoint, which reports exact
-`usedMicroCents` / `limitMicroCents` values, so the five-hour, weekly and monthly percentages keep
-their decimal part. If that internal endpoint is unavailable the public usage endpoint is used
-as-is — its integer percentages, with no local estimation. The old refinement model is gone.
-
-**2.4.5** is a full reliability and density pass: account-correct consumption history, atomic
-configuration writes, safer backup/restore, a reusable HTTP client with bounded responses, a
-five-week activity heat map, a compact one-line-per-window widget layout, and expanded CI gates.
-The desktop widget and the main window share the same payload and wording throughout.
-
-**2.4.6** completes the follow-up engineering pass: network polling is capped at four parallel
-fetches, snapshots carry a revision that wakes the interface and gates tray/alert work, the large
-storage/widget/app/notify files are split by responsibility, and CI runs fmt plus a zero-warning
-clippy gate.
+**2.5.0** redesigns the main window for higher density and clearer onboarding: navigation and
+buttons now use crisp painted vector icons instead of missing-glyph characters; Settings moves to
+three icon tabs with a 3-step setup guide and direct console links for obtaining keys; Overview,
+Balance and Subscriptions remove spare whitespace; and each subscription uses a single compact card
+combining quota bars with a billing-cycle bar chart, manual per-account monthly reset day (1–31),
+and fixed CodeArts / MiniMax chart queries via `primary_window()`.
 
 **2.4.7** fixes desktop widget overflow and overlap under locked widths: cards and the panel frame
 account for `inner_margin` plus stroke width, package windows use fixed-column rows with short
@@ -39,12 +21,35 @@ workflows now write the same complete release notes. It also tightens credential
 account whose key already belongs to another account is refused next to the AK/SK fields, and
 settings notices appear in the card that produced them.
 
-**2.5.0** redesigns the main window for higher density and clearer onboarding: navigation and
-buttons now use crisp painted vector icons instead of missing-glyph characters; Settings moves to
-three icon tabs with a 3-step setup guide and direct console links for obtaining keys; Overview,
-Balance and Subscriptions remove spare whitespace; and each subscription uses a single compact card
-combining quota bars with a billing-cycle bar chart, manual per-account monthly reset day (1–31),
-and fixed CodeArts / MiniMax chart queries via `primary_window()`.
+<details>
+<summary>Earlier versions (2.4.6 – 2.4.1)</summary>
+
+**2.4.6** completes the follow-up engineering pass: network polling is capped at four parallel
+fetches, snapshots carry a revision that wakes the interface and gates tray/alert work, the large
+storage/widget/app/notify files are split by responsibility, and CI runs fmt plus a zero-warning
+clippy gate.
+
+**2.4.5** is a full reliability and density pass: account-correct consumption history, atomic
+configuration writes, safer backup/restore, a reusable HTTP client with bounded responses, a
+five-week activity heat map, a compact one-line-per-window widget layout, and expanded CI gates.
+The desktop widget and the main window share the same payload and wording throughout.
+
+**2.4.3** reads OpenCode Go's quota from the Console's own Go status endpoint, which reports exact
+`usedMicroCents` / `limitMicroCents` values, so the five-hour, weekly and monthly percentages keep
+their decimal part. If that internal endpoint is unavailable the public usage endpoint is used
+as-is — its integer percentages, with no local estimation. The old refinement model is gone.
+
+**2.4.2** adds Huawei Cloud CodeArts. Enter only its AK and SK on the settings page; the
+subscription card shows the total, basic, on-demand and bonus credit buckets. The request is
+signed locally with `SDK-HMAC-SHA256` — no local proxy, environment variable or separate login
+is involved. The desktop widget reads the same payload, so the same buckets appear there.
+
+**2.4.1** switched both windows to the glow (OpenGL) renderer: the wgpu backend eframe 0.36
+defaults to runs on D3D12 and cost each process about 300 MB of working set on Windows. Set
+`DSMON_RENDERER=wgpu` to fall back on machines without usable OpenGL (remote desktops, some
+virtual machines).
+
+</details>
 
 ![Overview and desktop widget](assets/preview_overview.png)
 
