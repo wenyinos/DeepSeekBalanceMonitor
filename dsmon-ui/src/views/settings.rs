@@ -1,12 +1,14 @@
-//! Settings page: credentials, general options, alerts and data handling.
+//! Settings page: tabbed layout for credentials, general/alerts and data/about,
+//! with a clear step-by-step setup guide and vector icon controls.
 
 use dsmon_core::config::{
     AppConfig, ALERT_MODES, LANGUAGES, MAX_INTERVAL_MINUTES, MAX_LINE_PERCENT, MAX_RETENTION_DAYS,
     MAX_THRESHOLD_YUAN, MIN_INTERVAL_MINUTES, MIN_RETENTION_DAYS,
 };
-use egui::RichText;
+use egui::{CornerRadius, Margin, RichText, Stroke};
 
-use super::{card, View};
+use super::{badge, card, View};
+use crate::icons::{self, ButtonTone, Icon};
 use crate::theme::{Palette, Style};
 use dsmon_core::catalog::Mode;
 use dsmon_core::monitor::Snapshot;
@@ -15,6 +17,15 @@ use dsmon_core::storage;
 /// Where the release page lives, opened from the About card.
 pub const RELEASES_URL: &str = "https://github.com/wenyinos/DeepSeekBalanceMonitor/releases";
 
+/// Top-level sections inside the settings page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Tab {
+    #[default]
+    Accounts,
+    General,
+    Data,
+}
+
 /// What the page asks the application to do after a click.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
@@ -22,8 +33,8 @@ pub enum Action {
     Save,
     /// Discard the draft and reload from disk.
     Cancel,
-    /// Open the releases page in the browser.
-    OpenReleases,
+    /// Open an external https URL (platform console or releases page).
+    OpenUrl(&'static str),
     /// Store the keys entered in the credentials card right away.
     SaveKeys,
     /// The user confirmed clearing the keys marked with `0`.
@@ -41,16 +52,17 @@ pub enum Action {
     ClearOldData,
     /// Apply the draft's theme without saving, so the change is visible at once.
     Preview,
-    /// The start-up setting was switched. It is told to the system at once
-    /// rather than on save: it is not a draft value but a request to the
-    /// desktop, and a ticked box behind an unsaved page is exactly what
-    /// "starting with the session does not work" looked like.
+    /// Toggle starting with the desktop session immediately.
     AutoStart(bool),
 }
 
 /// Page state, owned by the application.
 #[derive(Debug, Clone)]
 pub struct State {
+    /// Active settings section.
+    pub tab: Tab,
+    /// Whether the quick-start setup guide card is expanded.
+    pub show_guide: bool,
     /// Edited copy of the configuration.
     pub draft: AppConfig,
     /// New key material, keyed by account id; empty means "keep what is
@@ -89,13 +101,16 @@ pub struct State {
 
 impl State {
     pub fn new(config: AppConfig, configured: std::collections::BTreeSet<String>) -> Self {
-        let stored = config
+        let stored: std::collections::BTreeSet<String> = config
             .accounts
             .iter()
             .filter(|account| matches!(storage::read_secret(&account.id), Ok(Some(_))))
             .map(|account| account.id.clone())
             .collect();
+        let show_guide = stored.is_empty();
         Self {
+            tab: Tab::Accounts,
+            show_guide,
             draft: config,
             keys: std::collections::BTreeMap::new(),
             codearts_keys: std::collections::BTreeMap::new(),
@@ -115,11 +130,12 @@ impl State {
         }
     }
 
-    /// Replaces the draft, for example after a cancel. The set of configured
-    /// platforms stays as it is.
+    /// Replaces the draft while keeping the active tab and configured set.
     pub fn reset(&mut self, config: AppConfig) {
         let configured = std::mem::take(&mut self.configured);
+        let tab = self.tab;
         *self = Self::new(config, configured);
+        self.tab = tab;
     }
 
     /// Recomputes which accounts already have a stored secret.
@@ -132,43 +148,7 @@ impl State {
             .map(|account| account.id.clone())
             .collect();
     }
-}
 
-/// Draws the page.
-pub fn show(
-    ui: &mut egui::Ui,
-    view: &View<'_>,
-    state: &mut State,
-    newer_version: Option<&str>,
-    snapshot: &Snapshot,
-) -> Option<Action> {
-    let mut action = None;
-    let mut preview = false;
-
-    credentials_card(ui, view, state, &mut action, snapshot);
-    general_card(ui, view, state, &mut preview, &mut action);
-    alerts_card(ui, view, state);
-    data_card(ui, view, state, &mut action);
-    about_card(ui, view, newer_version, &mut action);
-
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        if ui.button(view.text("save")).clicked() {
-            action = Some(Action::Save);
-        }
-        if ui.button(view.text("cancel")).clicked() {
-            action = Some(Action::Cancel);
-        }
-    });
-
-    // A theme change previews at once; an explicit Save or Cancel wins.
-    if action.is_none() && preview {
-        action = Some(Action::Preview);
-    }
-    action
-}
-
-impl State {
     /// Whether any field asks for its stored key to be erased.
     pub fn has_clear_request(&self) -> bool {
         self.keys.values().any(|value| {
@@ -180,15 +160,200 @@ impl State {
     }
 }
 
+/// Draws the page.
+pub fn show(
+    ui: &mut egui::Ui,
+    view: &View<'_>,
+    state: &mut State,
+    saved: &AppConfig,
+    newer_version: Option<&str>,
+    snapshot: &Snapshot,
+) -> Option<Action> {
+    let mut action = None;
+    let mut preview = false;
+    let is_dirty = state.draft != *saved || state.keys.values().any(|v| !v.is_empty());
+
+    top_bar(ui, view, state, is_dirty, &mut action);
+
+    match state.tab {
+        Tab::Accounts => {
+            if state.show_guide {
+                guide_card(ui, view, state);
+            }
+            credentials_card(ui, view, state, &mut action, snapshot);
+        }
+        Tab::General => {
+            ui.columns(2, |columns| {
+                general_card(&mut columns[0], view, state, &mut preview, &mut action);
+                alerts_card(&mut columns[1], view, state);
+            });
+        }
+        Tab::Data => {
+            ui.columns(2, |columns| {
+                data_card(&mut columns[0], view, state, &mut action);
+                backup_card(&mut columns[1], view, state, &mut action);
+                about_card(&mut columns[1], view, newer_version, &mut action);
+            });
+        }
+    }
+
+    if action.is_none() && preview {
+        action = Some(Action::Preview);
+    }
+    action
+}
+
+fn top_bar(
+    ui: &mut egui::Ui,
+    view: &View<'_>,
+    state: &mut State,
+    is_dirty: bool,
+    action: &mut Option<Action>,
+) {
+    let palette = view.palette;
+
+    card(ui, palette, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            for (tab, icon, label_key) in [
+                (Tab::Accounts, Icon::Key, "settings_tab_accounts"),
+                (Tab::General, Icon::Sliders, "settings_tab_general"),
+                (Tab::Data, Icon::Database, "settings_tab_data"),
+            ] {
+                if icons::tab_button(ui, palette, icon, view.text(label_key), state.tab == tab)
+                    .clicked()
+                {
+                    state.tab = tab;
+                }
+            }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if icons::labeled_button(
+                    ui,
+                    palette,
+                    Icon::Check,
+                    view.text("save"),
+                    ButtonTone::Primary,
+                )
+                .clicked()
+                {
+                    *action = Some(Action::Save);
+                }
+                if icons::labeled_button(
+                    ui,
+                    palette,
+                    Icon::Restore,
+                    view.text("cancel"),
+                    ButtonTone::Secondary,
+                )
+                .clicked()
+                {
+                    *action = Some(Action::Cancel);
+                }
+                if is_dirty {
+                    badge(
+                        ui,
+                        view.text("unsaved_changes"),
+                        palette.warning,
+                        palette.warning.gamma_multiply(0.16),
+                    );
+                }
+            });
+        });
+    });
+}
+
+fn guide_card(ui: &mut egui::Ui, view: &View<'_>, state: &mut State) {
+    let palette = view.palette;
+    let tint = palette
+        .accent
+        .gamma_multiply(if palette.dark { 0.11 } else { 0.08 });
+
+    egui::Frame::NONE
+        .fill(tint)
+        .stroke(Stroke::new(1.0, palette.accent.gamma_multiply(0.32)))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (icon_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+                icons::paint(
+                    ui.painter(),
+                    Icon::Key,
+                    icon_rect.center(),
+                    13.0,
+                    palette.accent,
+                );
+                ui.label(
+                    RichText::new(view.text("guide_title"))
+                        .size(13.5)
+                        .strong()
+                        .color(palette.text_primary),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if !state.stored.is_empty()
+                        && icons::compact_button(
+                            ui,
+                            palette,
+                            Icon::Check,
+                            view.text("hide_guide"),
+                            ButtonTone::Secondary,
+                        )
+                        .clicked()
+                    {
+                        state.show_guide = false;
+                    }
+                    if icons::compact_button(
+                        ui,
+                        palette,
+                        Icon::Import,
+                        view.text("guide_go_import"),
+                        ButtonTone::Secondary,
+                    )
+                    .clicked()
+                    {
+                        state.tab = Tab::Data;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            for key in ["guide_step_1", "guide_step_2", "guide_step_3"] {
+                ui.label(
+                    RichText::new(view.text(key))
+                        .size(12.0)
+                        .color(palette.text_primary),
+                );
+            }
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(view.text("guide_legacy_hint"))
+                    .size(11.5)
+                    .color(palette.text_secondary),
+            );
+        });
+    ui.add_space(8.0);
+}
+
 /// A settings row: label on the left, control on the right.
 fn row(ui: &mut egui::Ui, palette: &Palette, label: &str, control: impl FnOnce(&mut egui::Ui)) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new(label).color(palette.text_primary));
+        ui.label(RichText::new(label).size(12.5).color(palette.text_primary));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             control(ui);
         });
     });
-    ui.add_space(6.0);
+    ui.add_space(4.0);
+}
+
+fn alert_mode_label(view: &View<'_>, mode: &str) -> &'static str {
+    match mode {
+        "never" => view.text("alert_mode_never"),
+        "always" => view.text("alert_mode_always"),
+        "once" => view.text("alert_mode_once"),
+        _ => view.text("alert_mode_once"),
+    }
 }
 
 fn credentials_card(
@@ -204,65 +369,107 @@ fn credentials_card(
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(view.text("group_credentials"))
-                    .size(16.0)
+                    .size(15.5)
                     .color(palette.text_primary)
                     .strong(),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button(view.text("save_keys")).clicked() {
+                if icons::compact_button(
+                    ui,
+                    palette,
+                    Icon::Check,
+                    view.text("save_keys"),
+                    ButtonTone::Secondary,
+                )
+                .clicked()
+                {
                     *action = Some(Action::SaveKeys);
+                }
+                if !state.show_guide
+                    && icons::compact_button(
+                        ui,
+                        palette,
+                        Icon::Key,
+                        view.text("open_guide"),
+                        ButtonTone::Secondary,
+                    )
+                    .clicked()
+                {
+                    state.show_guide = true;
                 }
             });
         });
 
-        ui.add_space(4.0);
+        ui.add_space(2.0);
         if let Some(notice) = &state.notice {
-            ui.label(
-                RichText::new(notice)
-                    .color(palette.text_secondary)
-                    .size(12.0),
-            );
+            ui.label(RichText::new(notice).color(palette.positive).size(12.0));
         }
         ui.label(
             RichText::new(view.text("keys_hint"))
                 .color(palette.text_secondary)
-                .size(12.0),
+                .size(11.5),
         );
 
-        // Erasing a key is not reversible, so it waits for a second click.
         if state.pending_clear {
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(view.text("clear_confirm"))
-                        .color(palette.destructive)
-                        .size(12.0),
-                );
-                if ui.button(view.text("confirm")).clicked() {
-                    *action = Some(Action::ConfirmClear);
-                }
-                if ui.button(view.text("cancel")).clicked() {
-                    state.pending_clear = false;
-                    state.pending_clear_save = false;
-                }
-            });
+            egui::Frame::NONE
+                .fill(palette.destructive.gamma_multiply(0.12))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(view.text("clear_confirm"))
+                                .color(palette.destructive)
+                                .size(12.0),
+                        );
+                        if icons::compact_button(
+                            ui,
+                            palette,
+                            Icon::Trash,
+                            view.text("confirm"),
+                            ButtonTone::Danger,
+                        )
+                        .clicked()
+                        {
+                            *action = Some(Action::ConfirmClear);
+                        }
+                        if icons::compact_button(
+                            ui,
+                            palette,
+                            Icon::Restore,
+                            view.text("cancel"),
+                            ButtonTone::Secondary,
+                        )
+                        .clicked()
+                        {
+                            state.pending_clear = false;
+                            state.pending_clear_save = false;
+                        }
+                    });
+                });
         }
 
-        ui.add_space(10.0);
+        ui.add_space(8.0);
 
-        // Balance providers first, then subscriptions: the two report different
-        // things and are read in different places. Every account is a row; the
-        // platform is picked when a row is added, not when the key is typed.
-        for (heading, mode) in [
-            ("payg_accounts", Mode::Payg),
-            ("package_accounts", Mode::Package),
+        for (heading, hint, mode) in [
+            ("payg_accounts", "payg_accounts_hint", Mode::Payg),
+            ("package_accounts", "package_accounts_hint", Mode::Package),
         ] {
-            ui.label(
-                RichText::new(view.text(heading))
-                    .color(palette.text_secondary)
-                    .size(12.0),
-            );
-            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(view.text(heading))
+                        .color(palette.text_primary)
+                        .size(13.0)
+                        .strong(),
+                );
+                ui.label(
+                    RichText::new(view.text(hint))
+                        .color(palette.text_secondary)
+                        .size(11.5),
+                );
+            });
+            ui.add_space(4.0);
 
             let indices: Vec<usize> = state
                 .draft
@@ -278,10 +485,20 @@ fn credentials_card(
 
             let mut remove = None;
             let mut test = None;
+            let mut open_url = None;
             for index in indices {
                 let id = state.draft.accounts[index].id.clone();
                 ui.push_id(id, |ui| {
-                    account_row(ui, view, state, index, &mut remove, &mut test, snapshot);
+                    account_row(
+                        ui,
+                        view,
+                        state,
+                        index,
+                        &mut remove,
+                        &mut test,
+                        &mut open_url,
+                        snapshot,
+                    );
                 });
             }
             if let Some(index) = remove {
@@ -292,14 +509,19 @@ fn credentials_card(
             if let Some(id) = test {
                 *action = Some(Action::TestAccount(id));
             }
+            if let Some(url) = open_url {
+                *action = Some(Action::OpenUrl(url));
+            }
 
-            add_account_row(ui, view, state, heading, mode);
-            ui.add_space(10.0);
+            add_account_row(ui, view, state, heading, mode, action);
+            ui.add_space(8.0);
         }
     });
 }
 
-/// One account: its name, its platform, its key field and whether it polls.
+/// One account rendered inside a subtle rounded container so rows stay clearly
+/// separated and long platform names never truncate awkwardly.
+#[allow(clippy::too_many_arguments)]
 fn account_row(
     ui: &mut egui::Ui,
     view: &View<'_>,
@@ -307,12 +529,10 @@ fn account_row(
     index: usize,
     remove: &mut Option<usize>,
     test: &mut Option<String>,
+    open_url: &mut Option<&'static str>,
     snapshot: &Snapshot,
 ) {
     let palette = view.palette;
-    // Borrow the fields separately: the row edits the account while the key
-    // boxes edit `keys` / `codearts_keys`, and holding `&mut state` would make
-    // those look like overlapping borrows.
     let State {
         draft,
         keys,
@@ -321,133 +541,204 @@ fn account_row(
         ..
     } = state;
     let account = &mut draft.accounts[index];
-    let platform = dsmon_core::catalog::find(&account.platform)
+    let meta = dsmon_core::catalog::find(&account.platform);
+    let platform = meta
         .map(|meta| meta.display_name)
         .unwrap_or(account.platform.as_str())
         .to_owned();
+    let console_url = meta.map(|meta| meta.console_url);
     let id = account.id.clone();
     let is_codearts = account.platform == "codearts";
+    let has_stored = stored.contains(&id);
     let mut key_text = keys.get(&id).cloned().unwrap_or_default();
 
-    ui.horizontal(|ui| {
-        ui.add(
-            egui::TextEdit::singleline(&mut account.name)
-                .hint_text(view.text("account_name"))
-                .desired_width(130.0),
-        );
-        ui.label(
-            RichText::new(platform)
-                .color(palette.text_secondary)
-                .size(12.0),
-        );
-        if is_codearts {
-            let pair = codearts_keys
-                .entry(id.clone())
-                .or_insert_with(|| (String::new(), String::new()));
-            ui.add(
-                egui::TextEdit::singleline(&mut pair.0)
-                    .password(true)
-                    .hint_text("AK")
-                    .desired_width(105.0),
-            );
-            ui.add(
-                egui::TextEdit::singleline(&mut pair.1)
-                    .password(true)
-                    .hint_text("SK")
-                    .desired_width(105.0),
-            );
-            let (ak, sk) = (pair.0.trim().to_owned(), pair.1.trim().to_owned());
-            if ak.is_empty() && sk.is_empty() {
-                keys.remove(&id);
-                key_text.clear();
-            } else {
-                let combined = format!("{ak}\n{sk}");
-                keys.insert(id.clone(), combined.clone());
-                key_text = combined;
-            }
-        } else {
-            let key = keys.entry(id.clone()).or_default();
-            ui.add(
-                egui::TextEdit::singleline(key)
-                    .password(true)
-                    .hint_text("••••••••")
-                    .desired_width(180.0),
-            );
-            key_text = key.clone();
-        }
+    egui::Frame::NONE
+        .fill(palette.bg_app)
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.add(
+                    egui::TextEdit::singleline(&mut account.name)
+                        .hint_text(view.text("account_name"))
+                        .desired_width(120.0),
+                );
+                badge(ui, &platform, palette.text_secondary, palette.bg_panel);
 
-        let result = snapshot.test_results.get(&id);
-        let (status, color) = if !key_text.is_empty() {
-            (
-                if key_text.trim() == "0" {
-                    view.text("key_status_clear")
+                if is_codearts {
+                    let pair = codearts_keys
+                        .entry(id.clone())
+                        .or_insert_with(|| (String::new(), String::new()));
+                    let ak_hint = if has_stored { "AK (saved)" } else { "AK" };
+                    let sk_hint = if has_stored { "SK (saved)" } else { "SK" };
+                    ui.add(
+                        egui::TextEdit::singleline(&mut pair.0)
+                            .password(true)
+                            .hint_text(ak_hint)
+                            .desired_width(92.0),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut pair.1)
+                            .password(true)
+                            .hint_text(sk_hint)
+                            .desired_width(92.0),
+                    );
+                    let (ak, sk) = (pair.0.trim().to_owned(), pair.1.trim().to_owned());
+                    if ak.is_empty() && sk.is_empty() {
+                        keys.remove(&id);
+                        key_text.clear();
+                    } else {
+                        let combined = format!("{ak}\n{sk}");
+                        keys.insert(id.clone(), combined.clone());
+                        key_text = combined;
+                    }
                 } else {
-                    view.text("key_status_unsaved")
-                },
-                palette.text_secondary,
-            )
-        } else if let Some(result) = result {
-            (
-                if result.ok {
-                    view.text("test_ok")
-                } else {
-                    view.text("test_failed")
-                },
-                if result.ok {
-                    palette.positive
-                } else {
-                    palette.destructive
-                },
-            )
-        } else if stored.contains(&account.id) {
-            (view.text("key_status_saved"), palette.positive)
-        } else {
-            (view.text("key_status_missing"), palette.warning)
-        };
-        let response = ui.label(RichText::new(status).size(10.0).color(color));
-        if let Some(result) = result {
-            response.on_hover_text(&result.message);
-        }
-        if ui.small_button(view.text("test_key")).clicked() {
-            *test = Some(account.id.clone());
-        }
+                    let key = keys.entry(id.clone()).or_default();
+                    let hint = if has_stored {
+                        view.text("key_placeholder_saved")
+                    } else {
+                        view.text("key_placeholder_new")
+                    };
+                    ui.add(
+                        egui::TextEdit::singleline(key)
+                            .password(true)
+                            .hint_text(hint)
+                            .desired_width(184.0),
+                    );
+                    key_text = key.clone();
+                }
 
-        ui.checkbox(
-            &mut account.show_in_widget,
-            view.text("widget_show_account"),
-        );
-        if ui.small_button("×").clicked() {
-            *remove = Some(index);
-        }
-    });
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(view.text("account_alert_line"))
-                .color(palette.text_secondary)
-                .size(11.0),
-        );
-        ui.add(
-            egui::DragValue::new(&mut account.alert_threshold)
-                .range(0.0..=10_000.0)
-                .speed(0.1),
-        );
-        ui.add_space(8.0);
-        ui.label(
-            RichText::new(view.text("account_budget"))
-                .color(palette.text_secondary)
-                .size(11.0),
-        );
-        ui.add(
-            egui::DragValue::new(&mut account.monthly_budget)
-                .range(0.0..=100_000.0)
-                .speed(0.5),
-        );
-        ui.checkbox(&mut account.alert_enabled, view.text("account_alerts"));
-    });
+                let result = snapshot.test_results.get(&id);
+                let (status, fg) = if !key_text.is_empty() {
+                    (
+                        if key_text.trim() == "0" {
+                            view.text("key_status_clear")
+                        } else {
+                            view.text("key_status_unsaved")
+                        },
+                        palette.text_secondary,
+                    )
+                } else if let Some(result) = result {
+                    (
+                        if result.ok {
+                            view.text("test_ok")
+                        } else {
+                            view.text("test_failed")
+                        },
+                        if result.ok {
+                            palette.positive
+                        } else {
+                            palette.destructive
+                        },
+                    )
+                } else if has_stored {
+                    (view.text("key_status_saved"), palette.positive)
+                } else {
+                    (view.text("key_status_missing"), palette.warning)
+                };
+                let status_resp = badge(ui, status, fg, fg.gamma_multiply(0.15));
+                if let Some(result) = result {
+                    status_resp.on_hover_text(&result.message);
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if icons::icon_button(
+                        ui,
+                        palette,
+                        Icon::Trash,
+                        view.text("remove_account_tip"),
+                        true,
+                    )
+                    .clicked()
+                    {
+                        *remove = Some(index);
+                    }
+                    if icons::compact_button(
+                        ui,
+                        palette,
+                        Icon::Play,
+                        view.text("test_key"),
+                        ButtonTone::Secondary,
+                    )
+                    .clicked()
+                    {
+                        *test = Some(account.id.clone());
+                    }
+                    if let Some(url) = console_url {
+                        let tip = format!("{} ({url})", view.text("open_console_tip"));
+                        if icons::icon_button(ui, palette, Icon::ExternalLink, &tip, false)
+                            .clicked()
+                        {
+                            *open_url = Some(url);
+                        }
+                    }
+                });
+            });
+
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(
+                    RichText::new(view.text("account_alert_line"))
+                        .color(palette.text_secondary)
+                        .size(11.5),
+                )
+                .on_hover_text(view.text("alert_line_tip"));
+                ui.add(
+                    egui::DragValue::new(&mut account.alert_threshold)
+                        .range(0.0..=10_000.0)
+                        .speed(0.1),
+                )
+                .on_hover_text(view.text("alert_line_tip"));
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(view.text("account_budget"))
+                        .color(palette.text_secondary)
+                        .size(11.5),
+                )
+                .on_hover_text(view.text("budget_tip"));
+                ui.add(
+                    egui::DragValue::new(&mut account.monthly_budget)
+                        .range(0.0..=100_000.0)
+                        .speed(0.5),
+                )
+                .on_hover_text(view.text("budget_tip"));
+                if meta.is_some_and(|m| m.mode == Mode::Package) {
+                    ui.add_space(8.0);
+                    let mut day = account.billing_day.unwrap_or(0);
+                    ui.label(
+                        RichText::new(view.text("billing_day_label"))
+                            .color(palette.text_secondary)
+                            .size(11.5),
+                    )
+                    .on_hover_text(view.text("billing_day_settings_tip"));
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut day)
+                                .range(0..=dsmon_core::config::MAX_BILLING_DAY)
+                                .speed(0.2),
+                        )
+                        .on_hover_text(view.text("billing_day_settings_tip"))
+                        .changed()
+                    {
+                        account.billing_day = (day > 0).then_some(day);
+                    }
+                }
+                ui.add_space(8.0);
+                ui.checkbox(&mut account.alert_enabled, view.text("account_alerts"));
+                ui.checkbox(
+                    &mut account.show_in_widget,
+                    view.text("widget_show_account"),
+                );
+            });
+        });
+    ui.add_space(6.0);
 }
 
 /// Combines a CodeArts AK/SK pair into the stored two-line secret.
-/// Returns `None` when either half is blank.
 fn codearts_secret(ak: &str, sk: &str) -> Option<String> {
     let (ak, sk) = (ak.trim(), sk.trim());
     if ak.is_empty() || sk.is_empty() {
@@ -457,9 +748,7 @@ fn codearts_secret(ak: &str, sk: &str) -> Option<String> {
     }
 }
 
-/// The account that already uses `secret`, whether it is stored or still only
-/// in the draft. Adding the same key twice would poll one account twice and
-/// split its history.
+/// Finds an account that already uses `secret`.
 fn duplicate_account(state: &State, secret: &str) -> Option<String> {
     state
         .draft
@@ -475,13 +764,14 @@ fn duplicate_account(state: &State, secret: &str) -> Option<String> {
         .map(|account| account.label())
 }
 
-/// The row that adds another account of one mode.
+/// The row that adds another account of one mode, with a direct console link.
 fn add_account_row(
     ui: &mut egui::Ui,
     view: &View<'_>,
     state: &mut State,
     heading: &str,
     mode: Mode,
+    action: &mut Option<Action>,
 ) {
     let palette = view.palette;
     let platforms: Vec<&dsmon_core::catalog::PlatformMeta> = dsmon_core::catalog::PLATFORMS
@@ -498,91 +788,127 @@ fn add_account_row(
         .cloned()
         .filter(|key| platforms.iter().any(|meta| meta.key == key))
         .unwrap_or_else(|| platforms[0].key.to_owned());
-    let display = platforms
+    let chosen_meta = platforms
         .iter()
         .find(|meta| meta.key == chosen)
-        .map(|meta| meta.display_name)
-        .unwrap_or(chosen.as_str())
-        .to_owned();
+        .copied()
+        .unwrap_or(platforms[0]);
 
-    ui.horizontal(|ui| {
-        egui::ComboBox::from_id_salt(format!("add-account-{heading}"))
-            .selected_text(RichText::new(display).color(palette.text_secondary))
-            .show_ui(ui, |ui| {
-                for meta in &platforms {
-                    ui.selectable_value(&mut chosen, meta.key.to_owned(), meta.display_name);
+    egui::Frame::NONE
+        .fill(palette.bg_input.gamma_multiply(0.5))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                egui::ComboBox::from_id_salt(format!("add-account-{heading}"))
+                    .selected_text(
+                        RichText::new(chosen_meta.display_name).color(palette.text_primary),
+                    )
+                    .show_ui(ui, |ui| {
+                        for meta in &platforms {
+                            ui.selectable_value(
+                                &mut chosen,
+                                meta.key.to_owned(),
+                                meta.display_name,
+                            );
+                        }
+                    });
+                let tip = format!(
+                    "{} ({})",
+                    view.text("open_console_tip"),
+                    chosen_meta.console_url
+                );
+                if icons::icon_button(ui, palette, Icon::ExternalLink, &tip, false).clicked() {
+                    *action = Some(Action::OpenUrl(chosen_meta.console_url));
                 }
-            });
-        if chosen == "codearts" {
-            ui.add(
-                egui::TextEdit::singleline(&mut state.new_ak)
-                    .password(true)
-                    .hint_text("AK")
-                    .desired_width(100.0),
-            );
-            ui.add(
-                egui::TextEdit::singleline(&mut state.new_sk)
-                    .password(true)
-                    .hint_text("SK")
-                    .desired_width(100.0),
-            );
-        } else {
-            ui.add(
-                egui::TextEdit::singleline(&mut state.new_key)
-                    .password(true)
-                    .hint_text("••••••••")
-                    .desired_width(210.0),
-            );
-        }
-        if ui.button(view.text("add_account")).clicked() {
-            let codearts = chosen == "codearts";
-            let (ak, sk) = (
-                state.new_ak.trim().to_owned(),
-                state.new_sk.trim().to_owned(),
-            );
-            if codearts && ak.is_empty() != sk.is_empty() {
-                state.add_notice = Some(view.text("codearts_needs_both").to_owned());
-            } else {
-                let secret = if codearts {
-                    codearts_secret(&ak, &sk)
+
+                if chosen == "codearts" {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.new_ak)
+                            .password(true)
+                            .hint_text("AK")
+                            .desired_width(110.0),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.new_sk)
+                            .password(true)
+                            .hint_text("SK")
+                            .desired_width(110.0),
+                    );
                 } else {
-                    Some(state.new_key.trim().to_owned()).filter(|value| !value.is_empty())
-                };
-                let duplicate = secret
-                    .as_deref()
-                    .and_then(|secret| duplicate_account(state, secret));
-                if let Some(other) = duplicate {
-                    state.add_notice = Some(format!("{} {other}", view.text("duplicate_key")));
-                } else {
-                    let id = dsmon_core::accounts::new_id(&state.draft);
-                    let name = dsmon_core::accounts::next_name(&state.draft, &chosen);
-                    state
-                        .draft
-                        .accounts
-                        .push(dsmon_core::config::AccountConfig {
-                            id: id.clone(),
-                            platform: chosen.clone(),
-                            name,
-                            billing_day: None,
-                            show_in_widget: true,
-                            alert_enabled: true,
-                            alert_threshold: 0.0,
-                            monthly_budget: 0.0,
-                        });
-                    if let Some(secret) = secret {
-                        state.keys.insert(id.clone(), secret);
-                        if codearts {
-                            state.codearts_keys.insert(id, (ak, sk));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.new_key)
+                            .password(true)
+                            .hint_text(view.text("key_placeholder_new"))
+                            .desired_width(226.0),
+                    );
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if icons::compact_button(
+                        ui,
+                        palette,
+                        Icon::Plus,
+                        view.text("add_account"),
+                        ButtonTone::Primary,
+                    )
+                    .clicked()
+                    {
+                        let codearts = chosen == "codearts";
+                        let (ak, sk) = (
+                            state.new_ak.trim().to_owned(),
+                            state.new_sk.trim().to_owned(),
+                        );
+                        if codearts && ak.is_empty() != sk.is_empty() {
+                            state.add_notice = Some(view.text("codearts_needs_both").to_owned());
+                        } else {
+                            let secret = if codearts {
+                                codearts_secret(&ak, &sk)
+                            } else {
+                                Some(state.new_key.trim().to_owned())
+                                    .filter(|value| !value.is_empty())
+                            };
+                            let duplicate = secret
+                                .as_deref()
+                                .and_then(|secret| duplicate_account(state, secret));
+                            if let Some(other) = duplicate {
+                                state.add_notice =
+                                    Some(format!("{} {other}", view.text("duplicate_key")));
+                            } else {
+                                let id = dsmon_core::accounts::new_id(&state.draft);
+                                let name = dsmon_core::accounts::next_name(&state.draft, &chosen);
+                                state
+                                    .draft
+                                    .accounts
+                                    .push(dsmon_core::config::AccountConfig {
+                                        id: id.clone(),
+                                        platform: chosen.clone(),
+                                        name,
+                                        billing_day: None,
+                                        show_in_widget: true,
+                                        alert_enabled: true,
+                                        alert_threshold: 0.0,
+                                        monthly_budget: 0.0,
+                                    });
+                                if let Some(secret) = secret {
+                                    state.keys.insert(id.clone(), secret);
+                                    if codearts {
+                                        state.codearts_keys.insert(id, (ak, sk));
+                                    }
+                                }
+                                state.add_notice = None;
+                                state.new_key.clear();
+                                state.new_ak.clear();
+                                state.new_sk.clear();
+                            }
                         }
                     }
-                    state.add_notice = None;
-                    state.new_key.clear();
-                    state.new_ak.clear();
-                    state.new_sk.clear();
-                }
-            }
-        }
-    });
+                });
+            });
+        });
+
     if let Some(notice) = &state.add_notice {
         ui.label(RichText::new(notice).color(palette.destructive).size(12.0));
     }
@@ -601,11 +927,11 @@ fn general_card(
     card(ui, palette, |ui| {
         ui.label(
             RichText::new(view.text("group_general"))
-                .size(16.0)
+                .size(15.0)
                 .color(palette.text_primary)
                 .strong(),
         );
-        ui.add_space(8.0);
+        ui.add_space(6.0);
 
         row(ui, palette, view.text("interval_label"), |ui| {
             ui.add(
@@ -650,6 +976,7 @@ fn general_card(
             *preview |= changed;
         });
 
+        ui.separator();
         ui.add_space(4.0);
         if ui
             .checkbox(&mut state.draft.auto_start, view.text("auto_start"))
@@ -661,20 +988,17 @@ fn general_card(
             ui.label(
                 RichText::new(notice)
                     .color(palette.text_secondary)
-                    .size(12.0),
+                    .size(11.5),
             );
         }
         ui.add_space(4.0);
-
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut state.draft.proxy_enabled, view.text("proxy_enable"));
-            ui.add_enabled(
-                state.draft.proxy_enabled,
-                egui::TextEdit::singleline(&mut state.draft.http_proxy)
-                    .hint_text(view.text("proxy_placeholder"))
-                    .desired_width(220.0),
-            );
-        });
+        ui.checkbox(&mut state.draft.proxy_enabled, view.text("proxy_enable"));
+        ui.add_enabled(
+            state.draft.proxy_enabled,
+            egui::TextEdit::singleline(&mut state.draft.http_proxy)
+                .hint_text(view.text("proxy_placeholder"))
+                .desired_width(ui.available_width()),
+        );
     });
 }
 
@@ -684,11 +1008,11 @@ fn alerts_card(ui: &mut egui::Ui, view: &View<'_>, state: &mut State) {
     card(ui, palette, |ui| {
         ui.label(
             RichText::new(view.text("group_query"))
-                .size(16.0)
+                .size(15.0)
                 .color(palette.text_primary)
                 .strong(),
         );
-        ui.add_space(8.0);
+        ui.add_space(6.0);
 
         row(ui, palette, view.text("threshold_label"), |ui| {
             ui.add(
@@ -707,51 +1031,20 @@ fn alerts_card(ui: &mut egui::Ui, view: &View<'_>, state: &mut State) {
         });
 
         row(ui, palette, view.text("alert_mode_label"), |ui| {
+            let selected = alert_mode_label(view, &state.draft.alert_mode);
             egui::ComboBox::from_id_salt("alert-mode")
-                .selected_text(&state.draft.alert_mode)
+                .selected_text(selected)
                 .show_ui(ui, |ui| {
                     for mode in ALERT_MODES {
-                        ui.selectable_value(&mut state.draft.alert_mode, mode.to_owned(), mode);
+                        ui.selectable_value(
+                            &mut state.draft.alert_mode,
+                            mode.to_owned(),
+                            alert_mode_label(view, mode),
+                        );
                     }
                 });
         });
 
-        ui.checkbox(
-            &mut state.draft.api_alert_enabled,
-            view.text("api_alert_label"),
-        );
-
-        ui.checkbox(
-            &mut state.draft.peak_alert_enabled,
-            view.text("peak_alert_label"),
-        );
-
-        ui.checkbox(
-            &mut state.draft.quota_alert_enabled,
-            view.text("quota_alert_label"),
-        );
-
-        ui.checkbox(
-            &mut state.draft.update_check_enabled,
-            view.text("update_check_label"),
-        );
-
-        ui.add_space(6.0);
-        ui.checkbox(
-            &mut state.draft.quiet_hours_enabled,
-            view.text("quiet_hours_label"),
-        );
-        if state.draft.quiet_hours_enabled {
-            row(ui, palette, view.text("quiet_hours_start"), |ui| {
-                ui.add(egui::DragValue::new(&mut state.draft.quiet_hours_start).range(0..=23));
-            });
-            row(ui, palette, view.text("quiet_hours_end"), |ui| {
-                ui.add(egui::DragValue::new(&mut state.draft.quiet_hours_end).range(0..=23));
-            });
-        }
-
-        // The line for a day that is costing a lot. Zero is off, which is how
-        // it ships: only the user knows what "a lot" is for their account.
         row(ui, palette, view.text("brisk_threshold_label"), |ui| {
             ui.add(
                 egui::DragValue::new(&mut state.draft.brisk_threshold_yuan)
@@ -760,13 +1053,46 @@ fn alerts_card(ui: &mut egui::Ui, view: &View<'_>, state: &mut State) {
             );
         });
 
-        // The package counterpart, in percentage points of a plan's window.
         row(ui, palette, view.text("brisk_package_label"), |ui| {
             ui.add(
                 egui::DragValue::new(&mut state.draft.brisk_package_percent)
                     .range(0.0..=MAX_LINE_PERCENT)
                     .speed(1.0),
             );
+        });
+
+        ui.separator();
+        ui.add_space(4.0);
+        ui.checkbox(
+            &mut state.draft.api_alert_enabled,
+            view.text("api_alert_label"),
+        );
+        ui.checkbox(
+            &mut state.draft.peak_alert_enabled,
+            view.text("peak_alert_label"),
+        );
+        ui.checkbox(
+            &mut state.draft.quota_alert_enabled,
+            view.text("quota_alert_label"),
+        );
+        ui.checkbox(
+            &mut state.draft.update_check_enabled,
+            view.text("update_check_label"),
+        );
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.checkbox(
+                &mut state.draft.quiet_hours_enabled,
+                view.text("quiet_hours_label"),
+            );
+            if state.draft.quiet_hours_enabled {
+                ui.add(egui::DragValue::new(&mut state.draft.quiet_hours_start).range(0..=23))
+                    .on_hover_text(view.text("quiet_hours_start"));
+                ui.label(RichText::new("-").color(palette.text_secondary));
+                ui.add(egui::DragValue::new(&mut state.draft.quiet_hours_end).range(0..=23))
+                    .on_hover_text(view.text("quiet_hours_end"));
+            }
         });
     });
 }
@@ -776,12 +1102,12 @@ fn data_card(ui: &mut egui::Ui, view: &View<'_>, state: &mut State, action: &mut
 
     card(ui, palette, |ui| {
         ui.label(
-            RichText::new(view.text("retention_label"))
-                .size(16.0)
+            RichText::new(view.text("group_data"))
+                .size(15.0)
                 .color(palette.text_primary)
                 .strong(),
         );
-        ui.add_space(8.0);
+        ui.add_space(6.0);
 
         row(ui, palette, view.text("retention_label"), |ui| {
             ui.add(
@@ -791,80 +1117,123 @@ fn data_card(ui: &mut egui::Ui, view: &View<'_>, state: &mut State, action: &mut
             );
         });
 
-        row(ui, palette, view.text("export_path_label"), |ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut state.draft.export_path)
-                    .hint_text("~")
-                    .desired_width(260.0),
-            );
-        });
+        ui.label(
+            RichText::new(view.text("export_path_label"))
+                .size(12.5)
+                .color(palette.text_primary),
+        );
+        ui.add(
+            egui::TextEdit::singleline(&mut state.draft.export_path)
+                .hint_text("~")
+                .desired_width(ui.available_width()),
+        );
+        ui.add_space(6.0);
 
-        // Read afresh every frame: it is a couple of stat calls, and it means
-        // the figure is right after a poll, a cleanup or a long run.
         row(ui, palette, view.text("db_size_label"), |ui| {
+            let clear_label = crate::i18n::clear_button(view.lang, state.draft.retention_days);
+            if icons::compact_button(ui, palette, Icon::Trash, &clear_label, ButtonTone::Danger)
+                .clicked()
+            {
+                *action = Some(Action::ClearOldData);
+            }
             ui.label(
                 RichText::new(dsmon_core::storage::format_size(
                     dsmon_core::storage::database_size(),
                 ))
                 .color(palette.text_primary),
             );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .button(crate::i18n::clear_button(
-                        view.lang,
-                        state.draft.retention_days,
-                    ))
-                    .clicked()
-                {
-                    *action = Some(Action::ClearOldData);
-                }
-            });
         });
 
-        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(view.text("import_hint"))
+                .color(palette.text_secondary)
+                .size(11.5),
+        );
+        ui.add_space(4.0);
+        if icons::labeled_button(
+            ui,
+            palette,
+            Icon::Import,
+            view.text("import_legacy"),
+            ButtonTone::Secondary,
+        )
+        .clicked()
+        {
+            *action = Some(Action::ImportLegacy);
+        }
+
+        if let Some(notice) = &state.data_notice {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(notice)
+                    .color(palette.text_secondary)
+                    .size(11.5),
+            );
+        }
+    });
+}
+
+fn backup_card(ui: &mut egui::Ui, view: &View<'_>, state: &mut State, action: &mut Option<Action>) {
+    let palette = view.palette;
+
+    card(ui, palette, |ui| {
+        ui.label(
+            RichText::new(view.text("backup_now"))
+                .size(15.0)
+                .color(palette.text_primary)
+                .strong(),
+        );
+        ui.add_space(6.0);
         ui.horizontal(|ui| {
-            if ui.button(view.text("backup_now")).clicked() {
+            if icons::labeled_button(
+                ui,
+                palette,
+                Icon::Backup,
+                view.text("backup_now"),
+                ButtonTone::Primary,
+            )
+            .clicked()
+            {
                 *action = Some(Action::BackupNow);
             }
             ui.label(
                 RichText::new(view.text("backup_hint"))
                     .color(palette.text_secondary)
-                    .size(11.0),
+                    .size(11.5),
             );
         });
 
         ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(view.text("restore_hint"))
+                .size(12.5)
+                .color(palette.text_primary),
+        );
+        ui.add_space(2.0);
         ui.horizontal(|ui| {
+            let input_w = (ui.available_width() - 96.0).max(120.0);
             ui.add(
                 egui::TextEdit::singleline(&mut state.restore_path)
                     .hint_text(view.text("restore_hint"))
-                    .desired_width(260.0),
+                    .desired_width(input_w),
             );
-            if ui.button(view.text("restore_now")).clicked()
+            if icons::labeled_button(
+                ui,
+                palette,
+                Icon::Restore,
+                view.text("restore_now"),
+                ButtonTone::Secondary,
+            )
+            .clicked()
                 && !state.restore_path.trim().is_empty()
             {
                 *action = Some(Action::RestoreFrom(state.restore_path.trim().to_owned()));
             }
         });
-
-        ui.add_space(10.0);
-        ui.label(
-            RichText::new(view.text("import_hint"))
-                .color(palette.text_secondary)
-                .size(12.0),
-        );
-        ui.add_space(4.0);
-        if ui.button(view.text("import_legacy")).clicked() {
-            *action = Some(Action::ImportLegacy);
-        }
-        if let Some(notice) = &state.data_notice {
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(notice)
-                    .color(palette.text_secondary)
-                    .size(12.0),
-            );
-        }
     });
 }
 
@@ -878,28 +1247,41 @@ fn about_card(
 
     card(ui, palette, |ui| {
         ui.label(
-            RichText::new(dsmon_core::APP_NAME)
-                .size(16.0)
+            RichText::new(view.text("group_about"))
+                .size(15.0)
                 .color(palette.text_primary)
                 .strong(),
         );
-        ui.add_space(6.0);
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new(format!("v{}", dsmon_core::VERSION))
-                    .color(palette.text_secondary)
-                    .size(12.0),
+                RichText::new(dsmon_core::APP_NAME)
+                    .size(13.0)
+                    .color(palette.text_primary)
+                    .strong(),
+            );
+            badge(
+                ui,
+                &format!("v{}", dsmon_core::VERSION),
+                palette.text_secondary,
+                palette.bg_input,
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button(RELEASES_URL).clicked() {
-                    *action = Some(Action::OpenReleases);
+                if icons::compact_button(
+                    ui,
+                    palette,
+                    Icon::ExternalLink,
+                    view.text("releases_button"),
+                    ButtonTone::Secondary,
+                )
+                .on_hover_text(RELEASES_URL)
+                .clicked()
+                {
+                    *action = Some(Action::OpenUrl(RELEASES_URL));
                 }
             });
         });
 
-        // Only when the release page named one: a build that has moved on is
-        // said here as well as in a notification, since the settings page is
-        // where a user goes to look for the version.
         if let Some(latest) = newer_version {
             ui.add_space(4.0);
             ui.label(

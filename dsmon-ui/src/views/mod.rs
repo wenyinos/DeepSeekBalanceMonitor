@@ -24,32 +24,22 @@ impl View<'_> {
     }
 }
 
-/// Height of the status page's top-row cards: a floor every one of them meets,
-/// so the three columns line up whatever each has to say.
-///
-/// The tallest is the balance card — the figure and two lines under it — at 146
-/// points rendered the way the application renders (its own eight-point item
-/// spacing, not egui's default three); the health card is 140 and the
-/// connection card 113. A few points are added on top: the text comes from the
-/// host's own font, and a metric that differs slightly would otherwise leave
-/// that one card a hair taller than its neighbours.
-pub const SUMMARY_CARD_HEIGHT: f32 = 152.0;
+/// Height shared by multi-account balance cards so pairs line up neatly
+/// without inflating sparse cards with dead space.
+pub const SUMMARY_CARD_HEIGHT: f32 = 106.0;
 
-/// Height of a plan card's heading, which is the plan's name.
-pub const SUBSCRIPTION_HEADING_HEIGHT: f32 = 43.0;
+/// Height of a plan card's heading row (with inline service status and reset day).
+pub const SUBSCRIPTION_HEADING_HEIGHT: f32 = 34.0;
 
-/// Height of one window inside a plan card: its label line, its bar, and the
-/// pace line the bar carries.
-pub const SUBSCRIPTION_WINDOW_HEIGHT: f32 = 79.0;
+/// Height budget for one compact window row inside a plan card (bar row plus
+/// optional pace/credits line and spacing).
+pub const SUBSCRIPTION_WINDOW_HEIGHT: f32 = 38.0;
+
+/// Height reserved for the embedded cycle chart section inside a plan card.
+pub const SUBSCRIPTION_CHART_SECTION_HEIGHT: f32 = 118.0;
 
 /// The height every plan card is drawn at: a heading plus one window per row,
 /// counted over the plans on screen.
-///
-/// A card that sized itself to its contents made the page ragged — OpenCode Go
-/// carries three windows and MiniMax two, so the card beside it stood shorter —
-/// and the figure is the fullest card's own: 41 points of heading plus 77 per
-/// window, measured from rendered cards rather than guessed, with the same
-/// handful of points of slack for the host's font.
 ///
 /// This is a minimum and not a fixed height: a card that ever needed more room
 /// would take it, and stand taller than its neighbour — visible, rather than
@@ -57,10 +47,6 @@ pub const SUBSCRIPTION_WINDOW_HEIGHT: f32 = 79.0;
 pub fn subscription_card_height(windows: usize) -> f32 {
     SUBSCRIPTION_HEADING_HEIGHT + windows as f32 * SUBSCRIPTION_WINDOW_HEIGHT
 }
-
-/// Height shared by the two subscription charts, which differ by a line: only
-/// Command Code carries the billing-day field.
-pub const SUBSCRIPTION_CHART_HEIGHT: f32 = 232.0;
 
 /// Panel with the standard card styling, returning the panel's own rectangle
 /// so a caller can tell how much room it took.
@@ -79,8 +65,86 @@ pub fn card(
         })
         .response
         .rect;
-    ui.add_space(10.0);
+    ui.add_space(8.0);
     rect
+}
+
+/// Compact rounded badge used for platform tags and credential status labels.
+pub fn badge(
+    ui: &mut egui::Ui,
+    label: &str,
+    text_color: Color32,
+    bg_color: Color32,
+) -> egui::Response {
+    let font = egui::FontId::proportional(10.5);
+    let text_w = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), text_color)
+        .size()
+        .x;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(text_w + 12.0, 18.0), Sense::hover());
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(6), bg_color);
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        font,
+        text_color,
+    );
+    response
+}
+
+/// Friendly empty-state card with an icon, explanation and a button to Settings.
+pub fn empty_state(
+    ui: &mut egui::Ui,
+    view: &View<'_>,
+    icon: crate::icons::Icon,
+    title: &str,
+    body: &str,
+    action_label: &str,
+) -> bool {
+    let mut clicked = false;
+    let palette = view.palette;
+    card(ui, palette, |ui| {
+        ui.add_space(14.0);
+        ui.vertical_centered(|ui| {
+            let (icon_rect, _) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), Sense::hover());
+            ui.painter().circle_filled(
+                icon_rect.center(),
+                18.0,
+                palette.accent.gamma_multiply(0.14),
+            );
+            crate::icons::paint(ui.painter(), icon, icon_rect.center(), 18.0, palette.accent);
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(title)
+                    .size(15.0)
+                    .strong()
+                    .color(palette.text_primary),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(body)
+                    .size(12.0)
+                    .color(palette.text_secondary),
+            );
+            ui.add_space(12.0);
+            if crate::icons::labeled_button(
+                ui,
+                palette,
+                crate::icons::Icon::Settings,
+                action_label,
+                crate::icons::ButtonTone::Primary,
+            )
+            .clicked()
+            {
+                clicked = true;
+            }
+        });
+        ui.add_space(14.0);
+    });
+    clicked
 }
 
 /// A 3px progress line, filled up to `fraction`.

@@ -1,5 +1,5 @@
-//! Every account at a glance: totals per currency and one compact card per
-//! account, the ones closest to their line first.
+//! Every account at a glance: totals per currency and compact cards per
+//! account, ordered with the ones closest to their line first.
 
 use std::collections::BTreeMap;
 
@@ -8,10 +8,12 @@ use dsmon_core::config::{AccountConfig, AppConfig};
 use dsmon_core::history::{format_amount, format_percent};
 use dsmon_core::model::preferred_balance;
 use dsmon_core::monitor::{Snapshot, Subscription};
-use egui::{FontId, RichText, Sense};
+use egui::{Align2, CornerRadius, FontId, RichText, Sense};
 
-use super::{card, status_dot, usage_color, View};
+use super::{badge, card, status_color, status_dot, usage_color, View};
 use crate::fonts::DIGITS_FAMILY;
+use crate::icons::{self, ButtonTone, Icon};
+use crate::notify::format::format_busy_hours;
 
 /// What the page asks the application to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,6 +22,10 @@ pub enum Action {
     Open { platform: String, account: String },
     /// Open the subscriptions page for a package account.
     OpenSubscriptions,
+    /// Trigger an immediate refresh across configured accounts.
+    Refresh,
+    /// Open the settings page to configure accounts.
+    OpenSettings,
 }
 
 /// Draws the page.
@@ -36,35 +42,56 @@ pub fn show(
         .collect();
 
     if accounts.is_empty() {
-        ui.label(
-            RichText::new(view.text("overview_no_accounts"))
-                .color(view.palette.text_secondary)
-                .size(12.0),
-        );
+        if super::empty_state(
+            ui,
+            view,
+            Icon::Overview,
+            view.text("overview_no_accounts"),
+            view.text("guide_step_1"),
+            view.text("go_to_settings"),
+        ) {
+            return Some(Action::OpenSettings);
+        }
         return None;
     }
 
-    totals(ui, view, snapshot, &accounts);
-    ui.add_space(10.0);
+    if totals_header(ui, view, snapshot, &accounts) {
+        action = Some(Action::Refresh);
+    }
 
-    let mut ordered = accounts.clone();
+    let mut ordered = accounts;
     ordered.sort_by(|left, right| {
         risk(left, snapshot, config)
             .partial_cmp(&risk(right, snapshot, config))
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    for chunk in ordered.chunks(2) {
-        ui.columns(2, |columns| {
-            for (slot, account) in chunk.iter().enumerate() {
-                if let Some(chosen) =
-                    account_card(&mut columns[slot], view, snapshot, config, account)
-                {
-                    action = Some(chosen);
+    // Adaptive column count eliminates dead horizontal space for single
+    // accounts and fills wide windows evenly.
+    let cols = if ordered.len() == 1 {
+        1
+    } else if ordered.len() >= 3 && ui.available_width() >= 700.0 {
+        3
+    } else {
+        2
+    };
+
+    if cols == 1 {
+        if let Some(chosen) = account_card(ui, view, snapshot, config, ordered[0]) {
+            action = Some(chosen);
+        }
+    } else {
+        for chunk in ordered.chunks(cols) {
+            ui.columns(cols, |columns| {
+                for (slot, account) in chunk.iter().enumerate() {
+                    if let Some(chosen) =
+                        account_card(&mut columns[slot], view, snapshot, config, account)
+                    {
+                        action = Some(chosen);
+                    }
                 }
-            }
-        });
-        ui.add_space(8.0);
+            });
+        }
     }
 
     action
@@ -87,9 +114,6 @@ fn risk(account: &AccountConfig, snapshot: &Snapshot, config: &AppConfig) -> f64
             let Some((_, balance)) = preferred_balance(balances) else {
                 return 2.0;
             };
-            // The one line that exists is in yuan and belongs to DeepSeek; for
-            // another provider the balance has no comparable line, so it sorts
-            // by its own figure relative to a nominal one.
             let line = if account.alert_threshold > 0.0 {
                 account.alert_threshold
             } else if account.platform == dsmon_core::storage::KEY_DEEPSEEK {
@@ -114,8 +138,17 @@ fn risk(account: &AccountConfig, snapshot: &Snapshot, config: &AppConfig) -> f64
     }
 }
 
-/// The balances added up per currency. Currencies are never mixed.
-fn totals(ui: &mut egui::Ui, view: &View<'_>, snapshot: &Snapshot, accounts: &[&AccountConfig]) {
+/// Compact header strip with per-currency totals, last check time and refresh.
+/// Returns `true` when the refresh button is clicked.
+fn totals_header(
+    ui: &mut egui::Ui,
+    view: &View<'_>,
+    snapshot: &Snapshot,
+    accounts: &[&AccountConfig],
+) -> bool {
+    let palette = view.palette;
+    let mut refresh = false;
+
     let mut sums: BTreeMap<String, f64> = BTreeMap::new();
     for account in accounts {
         if !catalog::find(&account.platform).is_some_and(|meta| meta.mode == Mode::Payg) {
@@ -130,28 +163,71 @@ fn totals(ui: &mut egui::Ui, view: &View<'_>, snapshot: &Snapshot, accounts: &[&
         *sums.entry(currency.clone()).or_default() += balance.total_balance;
     }
 
-    ui.horizontal_wrapped(|ui| {
-        ui.label(
-            RichText::new(view.text("overview_total"))
-                .color(view.palette.text_secondary)
-                .size(12.0),
-        );
-        if sums.is_empty() {
+    card(ui, palette, |ui| {
+        ui.horizontal(|ui| {
             ui.label(
-                RichText::new("--")
-                    .color(view.palette.text_secondary)
-                    .size(12.0),
+                RichText::new(view.text("overview_tab"))
+                    .size(16.0)
+                    .strong()
+                    .color(palette.text_primary),
             );
-            return;
-        }
-        for (currency, total) in sums {
-            ui.label(
-                RichText::new(format!("{} {currency}", format_amount(total)))
-                    .color(view.palette.text_primary)
-                    .strong(),
+            badge(
+                ui,
+                &format!("{} {}", accounts.len(), view.text("accounts_count")),
+                palette.text_secondary,
+                palette.bg_input,
             );
-        }
+            if !sums.is_empty() {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(view.text("overview_total"))
+                        .color(palette.text_secondary)
+                        .size(12.0),
+                );
+                for (currency, total) in sums {
+                    ui.label(
+                        RichText::new(format_amount(total))
+                            .font(FontId::new(
+                                16.0,
+                                egui::FontFamily::Name(DIGITS_FAMILY.into()),
+                            ))
+                            .color(palette.text_primary),
+                    );
+                    ui.label(
+                        RichText::new(currency)
+                            .size(11.0)
+                            .color(palette.text_secondary),
+                    );
+                }
+            }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let label = if snapshot.checking {
+                    view.text("checking")
+                } else {
+                    view.text("refresh")
+                };
+                if icons::compact_button(ui, palette, Icon::Refresh, label, ButtonTone::Secondary)
+                    .clicked()
+                {
+                    refresh = true;
+                }
+                if let Some(checked) = snapshot.last_check {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} {}",
+                            view.text("last_check"),
+                            dsmon_core::time::format_local(checked)
+                        ))
+                        .size(11.5)
+                        .color(palette.text_secondary),
+                    );
+                }
+            });
+        });
     });
+
+    refresh
 }
 
 fn account_card(
@@ -178,31 +254,36 @@ fn account_card(
     };
 
     let panel = card(ui, palette, |ui| {
-        ui.set_min_height(96.0);
+        ui.set_min_height(104.0);
         ui.horizontal(|ui| {
             status_dot(ui, dot);
-            ui.label(
-                RichText::new(account.label())
-                    .size(14.0)
-                    .strong()
-                    .color(palette.text_primary),
+            ui.add(
+                egui::Label::new(
+                    RichText::new(account.label())
+                        .size(14.0)
+                        .strong()
+                        .color(palette.text_primary),
+                )
+                .truncate(),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    RichText::new(meta.display_name)
-                        .size(11.0)
-                        .color(palette.text_secondary),
+                badge(
+                    ui,
+                    meta.display_name,
+                    palette.text_secondary,
+                    palette.bg_input,
                 );
             });
         });
-        ui.add_space(4.0);
+        ui.add_space(6.0);
 
         match meta.mode {
             Mode::Payg => payg_body(ui, view, snapshot, account),
-            Mode::Package => package_body(ui, view, snapshot, account),
+            Mode::Package => package_body(ui, view, snapshot, meta, account),
         }
 
         if let Some(error) = error {
+            ui.add_space(2.0);
             ui.add(
                 egui::Label::new(RichText::new(error).color(palette.destructive).size(11.0))
                     .truncate(),
@@ -254,60 +335,171 @@ fn payg_body(ui: &mut egui::Ui, view: &View<'_>, snapshot: &Snapshot, account: &
                     palette.text_secondary
                 }),
         );
-        ui.label(RichText::new(currency).color(palette.text_secondary));
+        ui.label(
+            RichText::new(currency)
+                .size(11.5)
+                .color(palette.text_secondary),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.vertical(|ui| {
+                if let Some((spend_currency, spent)) = snapshot.today_spend.get(&account.id) {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} {} {spend_currency}",
+                            view.text("widget_today_spend"),
+                            format_amount(*spent)
+                        ))
+                        .size(11.0)
+                        .color(palette.text_secondary),
+                    );
+                }
+                if let Some(rate) = snapshot.consumption_rates.get(&account.id) {
+                    ui.label(
+                        RichText::new(format!(
+                            "{}/h · {}",
+                            format_amount(rate.hourly_rate),
+                            format_busy_hours(rate.busy_hours_left)
+                        ))
+                        .size(11.0)
+                        .color(palette.text_secondary),
+                    );
+                }
+            });
+        });
     });
-    if let Some((currency, spent)) = snapshot.today_spend.get(&account.id) {
+
+    ui.add_space(4.0);
+    if let Some((_, balance)) = preferred {
         ui.label(
             RichText::new(format!(
-                "{} {} {currency}",
-                view.text("widget_today_spend"),
-                format_amount(*spent)
+                "{} {} · {} {}",
+                view.text("topped_up"),
+                format_amount(balance.topped_up_balance),
+                view.text("granted"),
+                format_amount(balance.granted_balance),
             ))
             .size(11.0)
             .color(palette.text_secondary),
         );
-    }
-}
-
-fn package_body(ui: &mut egui::Ui, view: &View<'_>, snapshot: &Snapshot, account: &AccountConfig) {
-    let palette = view.palette;
-    let Some(Subscription::Loaded(quota)) = snapshot.packages.get(&account.id) else {
+    } else {
         ui.label(
             RichText::new(view.text("not_checked"))
                 .size(11.0)
                 .color(palette.text_secondary),
         );
-        return;
-    };
-    let Some((window, entry)) = quota.iter().min_by(|left, right| {
-        left.1
-            .percent_remaining
-            .partial_cmp(&right.1.percent_remaining)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    }) else {
+    }
+}
+
+fn package_body(
+    ui: &mut egui::Ui,
+    view: &View<'_>,
+    snapshot: &Snapshot,
+    meta: &catalog::PlatformMeta,
+    account: &AccountConfig,
+) {
+    let palette = view.palette;
+    let Some(Subscription::Loaded(quota)) = snapshot.packages.get(&account.id) else {
+        ui.label(
+            RichText::new(view.text("not_checked"))
+                .size(11.5)
+                .color(palette.text_secondary),
+        );
         return;
     };
 
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(format_percent(entry.usage_percent))
-                .font(FontId::new(
-                    22.0,
-                    egui::FontFamily::Name(DIGITS_FAMILY.into()),
-                ))
-                .color(palette.text_primary),
+    let mut shown = 0usize;
+    for name in meta.windows {
+        let Some(entry) = quota.get(*name) else {
+            continue;
+        };
+        if shown >= 3 {
+            break;
+        }
+        compact_window_bar(ui, view, name, entry.usage_percent, palette.text_secondary);
+        shown += 1;
+    }
+
+    if shown == 0 {
+        for (name, entry) in quota.iter().take(3) {
+            compact_window_bar(ui, view, name, entry.usage_percent, palette.text_secondary);
+        }
+    }
+
+    if let Some(status) = snapshot.platform_status.get(meta.key) {
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            status_dot(ui, status_color(palette, status));
+            ui.label(
+                RichText::new(crate::i18n::status_text(view.lang, status))
+                    .size(11.0)
+                    .color(palette.text_secondary),
+            );
+        });
+    }
+}
+
+fn compact_window_bar(
+    ui: &mut egui::Ui,
+    view: &View<'_>,
+    window: &str,
+    usage_percent: f64,
+    label_color: egui::Color32,
+) {
+    let palette = view.palette;
+    let width = ui.available_width();
+    let (row_rect, _) = ui.allocate_exact_size(egui::vec2(width, 18.0), Sense::hover());
+    let label_w = 52.0_f32;
+    let pct_w = 46.0_f32;
+    let gap = 6.0_f32;
+
+    let label_rect = egui::Rect::from_min_max(
+        row_rect.min,
+        egui::pos2(
+            (row_rect.left() + label_w).min(row_rect.right()),
+            row_rect.bottom(),
+        ),
+    );
+    let pct_rect = egui::Rect::from_min_max(
+        egui::pos2(
+            (row_rect.right() - pct_w).max(label_rect.right() + gap),
+            row_rect.top(),
+        ),
+        row_rect.max,
+    );
+    let bar_left = label_rect.right() + gap;
+    let bar_right = (pct_rect.left() - gap).max(bar_left + 12.0);
+    let bar_rect = egui::Rect::from_center_size(
+        egui::pos2((bar_left + bar_right) * 0.5, row_rect.center().y),
+        egui::vec2((bar_right - bar_left).max(0.0), 5.0),
+    );
+
+    ui.painter().with_clip_rect(label_rect).text(
+        egui::pos2(label_rect.left(), row_rect.center().y),
+        Align2::LEFT_CENTER,
+        view.text(catalog::window_label_key(window)),
+        FontId::proportional(11.0),
+        label_color,
+    );
+    ui.painter()
+        .rect_filled(bar_rect, CornerRadius::same(3), palette.bg_input);
+    let fraction = (usage_percent as f32 / 100.0).clamp(0.0, 1.0);
+    if fraction > 0.0 {
+        let filled = egui::Rect::from_min_size(
+            bar_rect.min,
+            egui::vec2(bar_rect.width() * fraction, bar_rect.height()),
         );
-        ui.label(
-            RichText::new(view.text(catalog::window_label_key(window)))
-                .size(11.0)
-                .color(palette.text_secondary),
+        ui.painter().rect_filled(
+            filled,
+            CornerRadius::same(3),
+            usage_color(palette, usage_percent as f32),
         );
-    });
-    super::progress_line(
-        ui,
-        palette,
-        entry.usage_percent as f32 / 100.0,
-        usage_color(palette, entry.usage_percent as f32),
+    }
+    ui.painter().text(
+        egui::pos2(pct_rect.right(), row_rect.center().y),
+        Align2::RIGHT_CENTER,
+        format_percent(usage_percent),
+        FontId::new(11.5, egui::FontFamily::Name(DIGITS_FAMILY.into())),
+        palette.text_primary,
     );
 }
 

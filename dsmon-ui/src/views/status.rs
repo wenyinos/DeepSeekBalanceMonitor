@@ -1,7 +1,7 @@
 //! Status page: balance, service health and the balance trend.
 //!
-//! The two summary cards sit side by side; the chart takes the full width
-//! underneath.
+//! Single-account views stack health and trend summary beside the balance card
+//! so no column sits half-empty, leaving maximum vertical room for the chart.
 
 use chrono::{Datelike, Local, NaiveDate};
 use dsmon_core::config::AppConfig;
@@ -11,6 +11,7 @@ use egui::{FontId, RichText};
 
 use super::{card, history, status_color, status_dot, View};
 use crate::fonts::DIGITS_FAMILY;
+use crate::icons::{self, ButtonTone, Icon};
 use crate::notify::format::format_busy_hours;
 
 /// What the page asks the application to do.
@@ -39,8 +40,6 @@ pub fn show(
     let mut refresh = false;
     let mut history_action = None;
 
-    // Every account of the platform keeps its own card: two keys of the same
-    // provider are two balances, not one.
     let of_platform: Vec<&dsmon_core::config::AccountConfig> = accounts
         .iter()
         .filter(|account| account.platform == platform && configured.contains(&account.id))
@@ -55,69 +54,62 @@ pub fn show(
             .unwrap_or_default();
     }
 
-    for chunk in of_platform.chunks(2) {
+    if of_platform.len() == 1 {
+        let account = of_platform[0];
         ui.columns(2, |columns| {
-            for (slot, account) in chunk.iter().enumerate() {
-                balance_card(
-                    &mut columns[slot],
-                    view,
-                    snapshot,
-                    config,
-                    account,
-                    &mut refresh,
-                );
+            balance_card(
+                &mut columns[0],
+                view,
+                snapshot,
+                config,
+                account,
+                0.0,
+                &mut refresh,
+            );
+            if platform == dsmon_core::storage::KEY_DEEPSEEK {
+                health_card(&mut columns[1], view, snapshot, 0.0);
+            } else {
+                let ids = [account.id.as_str()];
+                connection_card(&mut columns[1], view, snapshot, &ids, 0.0);
             }
+            history::show_summary(&mut columns[1], view, history, 0.0);
         });
-        ui.add_space(8.0);
-    }
-
-    // The trend summary and the provider's health sit together below the
-    // balances. The health card differs: DeepSeek has a public status page,
-    // the others report whether their last read went through.
-    ui.columns(2, |columns| {
-        history_action = history::show_summary(&mut columns[0], view, history);
-
-        if platform == dsmon_core::storage::KEY_DEEPSEEK {
-            health_card(&mut columns[1], view, snapshot);
-        } else {
-            let ids: Vec<&str> = of_platform
-                .iter()
-                .map(|account| account.id.as_str())
-                .collect();
-            connection_card(&mut columns[1], view, snapshot, &ids);
-        }
-    });
-
-    // Which account the chart follows, when the platform has more than one.
-    if of_platform.len() > 1 {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(view.text("account_label")).color(view.palette.text_secondary));
-            let before = history.account.clone();
-            let current = of_platform
-                .iter()
-                .find(|account| account.id == history.account)
-                .map(|account| account.label())
-                .unwrap_or_default();
-            egui::ComboBox::from_id_salt("history-account")
-                .selected_text(current)
-                .show_ui(ui, |ui| {
-                    for account in &of_platform {
-                        ui.selectable_value(
-                            &mut history.account,
-                            account.id.clone(),
-                            account.label(),
+    } else {
+        for chunk in of_platform.chunks(2) {
+            if chunk.len() == 1 {
+                balance_card(ui, view, snapshot, config, chunk[0], 0.0, &mut refresh);
+            } else {
+                ui.columns(2, |columns| {
+                    for (slot, account) in chunk.iter().enumerate() {
+                        balance_card(
+                            &mut columns[slot],
+                            view,
+                            snapshot,
+                            config,
+                            account,
+                            super::SUMMARY_CARD_HEIGHT,
+                            &mut refresh,
                         );
                     }
                 });
-            if history.account != before {
-                history_action = Some(history::Action::Reload);
+            }
+        }
+
+        ui.columns(2, |columns| {
+            history::show_summary(&mut columns[0], view, history, 68.0);
+            if platform == dsmon_core::storage::KEY_DEEPSEEK {
+                health_card(&mut columns[1], view, snapshot, 68.0);
+            } else {
+                let ids: Vec<&str> = of_platform
+                    .iter()
+                    .map(|account| account.id.as_str())
+                    .collect();
+                connection_card(&mut columns[1], view, snapshot, &ids, 68.0);
             }
         });
-        ui.add_space(4.0);
     }
 
-    // The filter row and the chart keep the full width below.
-    if let Some(action) = history::show_chart(ui, view, history) {
+    if let Some(action) = history::show_chart(ui, view, history, &of_platform) {
         history_action = Some(action);
     }
 
@@ -136,19 +128,25 @@ fn balance_card(
     snapshot: &Snapshot,
     config: &AppConfig,
     account: &dsmon_core::config::AccountConfig,
+    min_height: f32,
     refresh: &mut bool,
 ) {
     let palette = view.palette;
 
     card(ui, palette, |ui| {
-        ui.set_min_height(super::SUMMARY_CARD_HEIGHT);
+        if min_height > 0.0 {
+            ui.set_min_height(min_height);
+        }
 
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(account.label())
-                    .size(16.0)
-                    .color(palette.text_primary)
-                    .strong(),
+            ui.add(
+                egui::Label::new(
+                    RichText::new(account.label())
+                        .size(15.5)
+                        .color(palette.text_primary)
+                        .strong(),
+                )
+                .truncate(),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let label = if snapshot.checking {
@@ -156,17 +154,14 @@ fn balance_card(
                 } else {
                     view.text("check_now")
                 };
-                if ui.button(label).clicked() {
+                if icons::compact_button(ui, palette, Icon::Refresh, label, ButtonTone::Secondary)
+                    .clicked()
+                {
                     *refresh = true;
                 }
             });
         });
 
-        ui.add_space(2.0);
-
-        // Every line is drawn whether or not a reading has arrived yet, with
-        // placeholders standing in for the figures. The card therefore keeps the
-        // same height and nothing shifts when data lands.
         let balances = snapshot.balances.get(&account.id);
         let preferred = balances.and_then(preferred_balance);
         let amount = preferred
@@ -189,11 +184,9 @@ fn balance_card(
                         palette.text_secondary
                     }),
             );
-            ui.add_space(6.0);
+            ui.add_space(4.0);
             ui.label(RichText::new(currency).color(palette.text_secondary));
         });
-
-        ui.add_space(2.0);
 
         let (topped, granted) = preferred
             .map(|(_, balance)| {
@@ -302,7 +295,6 @@ fn balance_card(
             }
         }
 
-        ui.add_space(2.0);
         ui.label(
             RichText::new(match &snapshot.last_check {
                 Some(checked) => format!(
@@ -313,11 +305,9 @@ fn balance_card(
                 None => view.text("not_checked").to_owned(),
             })
             .color(palette.text_secondary)
-            .size(12.0),
+            .size(11.5),
         );
 
-        // Show why there is no figure: this platform's own failure, or the whole
-        // poll's, which is the case when the key could not even be read.
         let failure =
             snapshot
                 .balance_errors
@@ -328,65 +318,69 @@ fn balance_card(
                     None
                 });
         if let Some(error) = failure {
-            ui.add_space(2.0);
-            ui.label(RichText::new(error).color(palette.destructive).size(12.0));
+            ui.label(RichText::new(error).color(palette.destructive).size(11.5));
         }
     });
 }
 
 /// Whether the provider could be reached on the last poll.
-///
-/// Derived rather than fetched: every platform reports success or failure anyway,
-/// and only DeepSeek publishes a status page of its own.
-fn connection_card(ui: &mut egui::Ui, view: &View<'_>, snapshot: &Snapshot, accounts: &[&str]) {
+fn connection_card(
+    ui: &mut egui::Ui,
+    view: &View<'_>,
+    snapshot: &Snapshot,
+    accounts: &[&str],
+    min_height: f32,
+) {
     let palette = view.palette;
 
     card(ui, palette, |ui| {
-        ui.set_min_height(super::SUMMARY_CARD_HEIGHT);
-        ui.label(
-            RichText::new(view.text("connection_status"))
-                .size(16.0)
-                .color(palette.text_primary)
-                .strong(),
-        );
-        ui.add_space(8.0);
-
+        if min_height > 0.0 {
+            ui.set_min_height(min_height);
+        }
         let error = accounts
             .iter()
             .find_map(|account| snapshot.balance_errors.get(*account));
 
         ui.horizontal(|ui| {
-            status_dot(
-                ui,
-                if error.is_some() {
-                    palette.destructive
-                } else {
-                    palette.positive
-                },
-            );
             ui.label(
-                RichText::new(view.text(if error.is_some() {
-                    "connection_failed"
-                } else {
-                    "connection_ok"
-                }))
-                .color(palette.text_primary),
+                RichText::new(view.text("connection_status"))
+                    .size(14.5)
+                    .color(palette.text_primary)
+                    .strong(),
             );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new(view.text(if error.is_some() {
+                        "connection_failed"
+                    } else {
+                        "connection_ok"
+                    }))
+                    .size(12.0)
+                    .color(palette.text_primary),
+                );
+                status_dot(
+                    ui,
+                    if error.is_some() {
+                        palette.destructive
+                    } else {
+                        palette.positive
+                    },
+                );
+            });
         });
 
-        ui.add_space(6.0);
         match error {
             Some(error) => {
-                // One line, with the whole message on hover: the card is a fixed
-                // height, and a long reason would push its text out of the panel.
+                ui.add_space(2.0);
                 ui.add(
-                    egui::Label::new(RichText::new(error).color(palette.destructive).size(12.0))
+                    egui::Label::new(RichText::new(error).color(palette.destructive).size(11.5))
                         .truncate(),
                 )
                 .on_hover_text(error);
             }
             None => {
                 if let Some(checked) = snapshot.last_check {
+                    ui.add_space(2.0);
                     ui.label(
                         RichText::new(format!(
                             "{} {}",
@@ -394,7 +388,7 @@ fn connection_card(ui: &mut egui::Ui, view: &View<'_>, snapshot: &Snapshot, acco
                             dsmon_core::time::format_local(checked)
                         ))
                         .color(palette.text_secondary)
-                        .size(12.0),
+                        .size(11.5),
                     );
                 }
             }
@@ -402,19 +396,13 @@ fn connection_card(ui: &mut egui::Ui, view: &View<'_>, snapshot: &Snapshot, acco
     });
 }
 
-fn health_card(ui: &mut egui::Ui, view: &View<'_>, snapshot: &Snapshot) {
+fn health_card(ui: &mut egui::Ui, view: &View<'_>, snapshot: &Snapshot, min_height: f32) {
     let palette = view.palette;
 
     card(ui, palette, |ui| {
-        ui.set_min_height(super::SUMMARY_CARD_HEIGHT);
-        ui.label(
-            RichText::new(view.text("service_status"))
-                .size(16.0)
-                .color(palette.text_primary)
-                .strong(),
-        );
-        ui.add_space(8.0);
-
+        if min_height > 0.0 {
+            ui.set_min_height(min_height);
+        }
         let status = if snapshot.service_status.is_empty() {
             "unknown"
         } else {
@@ -422,11 +410,33 @@ fn health_card(ui: &mut egui::Ui, view: &View<'_>, snapshot: &Snapshot) {
         };
 
         ui.horizontal(|ui| {
-            status_dot(ui, status_color(palette, status));
             ui.label(
-                RichText::new(crate::i18n::status_text(view.lang, status))
-                    .color(palette.text_primary),
+                RichText::new(view.text("service_status"))
+                    .size(14.5)
+                    .color(palette.text_primary)
+                    .strong(),
             );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new(crate::i18n::status_text(view.lang, status))
+                        .size(12.0)
+                        .color(palette.text_primary),
+                );
+                status_dot(ui, status_color(palette, status));
+            });
         });
+
+        if let Some(checked) = snapshot.last_check {
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(format!(
+                    "{} {}",
+                    view.text("last_check"),
+                    dsmon_core::time::format_local(checked)
+                ))
+                .color(palette.text_secondary)
+                .size(11.5),
+            );
+        }
     });
 }

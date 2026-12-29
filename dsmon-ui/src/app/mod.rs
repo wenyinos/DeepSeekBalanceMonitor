@@ -468,6 +468,9 @@ impl eframe::App for App {
             for message in self.alerts.judge(&snapshot, &self.config, &lang) {
                 crate::notify::send(message);
             }
+            if self.page == Page::Subscriptions {
+                self.subscriptions.reload(&self.config.accounts);
+            }
         }
 
         // A start asked for by the session stays out of the way — but only once
@@ -505,29 +508,59 @@ impl eframe::App for App {
         let mut switch = false;
 
         egui::Panel::left("navigation")
-            .exact_size(190.0)
+            .exact_size(176.0)
             .resizable(false)
             .frame(
                 Frame::NONE
                     .fill(palette.bg_sidebar)
-                    .inner_margin(Margin::same(12)),
+                    .inner_margin(Margin::symmetric(10, 12)),
             )
             .show(ui, |ui| {
+                let sidebar_rect = ui.max_rect();
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let (mark, _) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), Sense::hover());
+                    ui.painter().rect_filled(
+                        mark,
+                        CornerRadius::same(6),
+                        palette.accent.gamma_multiply(0.18),
+                    );
+                    crate::icons::paint(
+                        ui.painter(),
+                        crate::icons::Icon::Overview,
+                        mark.center(),
+                        11.5,
+                        palette.accent,
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(dsmon_core::APP_NAME)
+                                .size(13.0)
+                                .color(palette.text_primary)
+                                .strong(),
+                        )
+                        .truncate(),
+                    );
+                });
+                ui.add_space(8.0);
+                ui.separator();
                 ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new(dsmon_core::APP_NAME)
-                        .color(palette.text_primary)
-                        .strong(),
-                );
-                ui.add_space(14.0);
 
                 if !self.configured.is_empty() {
                     let selected = self.page == Page::Overview;
-                    if nav_item(ui, &palette, tr(&lang, "overview_tab"), selected).clicked()
+                    if nav_item(
+                        ui,
+                        &palette,
+                        crate::icons::Icon::Overview,
+                        tr(&lang, "overview_tab"),
+                        selected,
+                    )
+                    .clicked()
                         && !selected
                     {
                         self.page = Page::Overview;
                     }
+                    ui.add_space(2.0);
                 }
 
                 // One entry per *configured* balance platform — decided by the
@@ -541,15 +574,24 @@ impl eframe::App for App {
                     }
                     let selected = matches!(&self.page, Page::Balance(key) if key == meta.key);
                     let label = format!("{} {}", meta.display_name, tr(&lang, "balance_word"));
-                    if nav_item(ui, &palette, &label, selected).clicked() && !selected {
+                    if nav_item(ui, &palette, crate::icons::Icon::Wallet, &label, selected)
+                        .clicked()
+                        && !selected
+                    {
                         self.page = Page::Balance(meta.key.to_owned());
                         self.reload_history();
                     }
+                    ui.add_space(2.0);
                 }
 
-                for page in [Page::Subscriptions, Page::Settings] {
+                for (page, icon) in [
+                    (Page::Subscriptions, crate::icons::Icon::Layers),
+                    (Page::Settings, crate::icons::Icon::Settings),
+                ] {
                     let selected = self.page == page;
-                    if nav_item(ui, &palette, page.label(&lang), selected).clicked() && !selected {
+                    if nav_item(ui, &palette, icon, page.label(&lang), selected).clicked()
+                        && !selected
+                    {
                         // Decide before the value moves into `self.page`.
                         let is_subscriptions = page == Page::Subscriptions;
                         self.page = page;
@@ -557,20 +599,61 @@ impl eframe::App for App {
                             self.subscriptions.reload(&self.config.accounts);
                         }
                     }
+                    ui.add_space(2.0);
                 }
 
-                // Scheme switch, pinned to the bottom of the sidebar.
+                // Scheme switch and version footer, pinned to the bottom.
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    ui.add_space(4.0);
-                    let label = if palette.dark {
-                        tr(&lang, "day_mode")
+                    ui.add_space(2.0);
+                    let version_response = ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("v{}", dsmon_core::VERSION))
+                                .size(11.0)
+                                .color(palette.text_secondary),
+                        );
+                        if let Some(latest) = &snapshot.newer_version {
+                            views::status_dot(ui, palette.warning);
+                            ui.label(
+                                egui::RichText::new(format!("v{latest}"))
+                                    .size(10.5)
+                                    .color(palette.warning),
+                            );
+                        }
+                    });
+                    if snapshot.newer_version.is_some() {
+                        let version_hit = ui.interact(
+                            version_response.response.rect,
+                            ui.make_persistent_id("sidebar-version"),
+                            Sense::click(),
+                        );
+                        if version_hit.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if version_hit.clicked() {
+                            self.page = Page::Settings;
+                            self.settings.tab = views::settings::Tab::Data;
+                        }
+                    }
+                    ui.add_space(6.0);
+                    let (scheme_icon, label) = if palette.dark {
+                        (crate::icons::Icon::Sun, tr(&lang, "day_mode"))
                     } else {
-                        tr(&lang, "night_mode")
+                        (crate::icons::Icon::Moon, tr(&lang, "night_mode"))
                     };
-                    if ui.button(label).clicked() {
+                    if crate::icons::full_width_button(ui, &palette, scheme_icon, label).clicked() {
                         switch = true;
                     }
                 });
+
+                // Subtle 1px divider separating the sidebar from the content panel.
+                let edge_x = sidebar_rect.right() + 10.0;
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(edge_x, sidebar_rect.top() - 12.0),
+                        egui::pos2(edge_x, sidebar_rect.bottom() + 12.0),
+                    ],
+                    egui::Stroke::new(1.0, palette.border),
+                );
             });
 
         if switch {
@@ -581,7 +664,7 @@ impl eframe::App for App {
             .frame(
                 Frame::NONE
                     .fill(palette.bg_app)
-                    .inner_margin(Margin::same(16)),
+                    .inner_margin(Margin::symmetric(16, 14)),
             )
             .show(ui, |ui| {
                 // The status page fills the window so it never scrolls; the
@@ -605,6 +688,11 @@ impl eframe::App for App {
                                     views::overview::Action::OpenSubscriptions => {
                                         self.page = Page::Subscriptions;
                                         self.subscriptions.reload(&self.config.accounts);
+                                    }
+                                    views::overview::Action::Refresh => self.monitor.refresh(),
+                                    views::overview::Action::OpenSettings => {
+                                        self.page = Page::Settings;
+                                        self.settings.tab = views::settings::Tab::Accounts;
                                     }
                                 }
                             }
@@ -640,12 +728,15 @@ impl eframe::App for App {
                             ) {
                                 match action {
                                     views::subscriptions::Action::BillingDay(account, day) => {
+                                        let mut is_command_code = false;
                                         if let Some(entry) = self
                                             .config
                                             .accounts
                                             .iter_mut()
                                             .find(|entry| entry.id == account)
                                         {
+                                            is_command_code =
+                                                entry.platform == storage::KEY_COMMAND_CODE;
                                             entry.billing_day = Some(day);
                                         }
                                         if let Some(entry) = self
@@ -657,11 +748,19 @@ impl eframe::App for App {
                                         {
                                             entry.billing_day = Some(day);
                                         }
-                                        self.subscriptions.billing_day = day;
+                                        if is_command_code {
+                                            self.config.billing_day_command_code = day;
+                                            self.settings.draft.billing_day_command_code = day;
+                                            self.subscriptions.billing_day = day;
+                                        }
                                         let _ = self.config.save();
                                     }
                                     views::subscriptions::Action::Refresh => {
                                         self.monitor.refresh_subscriptions()
+                                    }
+                                    views::subscriptions::Action::OpenSettings => {
+                                        self.page = Page::Settings;
+                                        self.settings.tab = views::settings::Tab::Accounts;
                                     }
                                 }
                             }
@@ -673,6 +772,7 @@ impl eframe::App for App {
                                 ui,
                                 &view,
                                 &mut self.settings,
+                                &self.config,
                                 snapshot.newer_version.as_deref(),
                                 &snapshot,
                             ) {
@@ -733,9 +833,7 @@ impl eframe::App for App {
                                         self.settings.reset(self.config.clone());
                                         apply_theme(ui.ctx(), &self.config);
                                     }
-                                    views::settings::Action::OpenReleases => {
-                                        open_url(views::settings::RELEASES_URL)
-                                    }
+                                    views::settings::Action::OpenUrl(url) => open_url(url),
                                     views::settings::Action::Preview => {
                                         apply_theme(ui.ctx(), &self.settings.draft)
                                     }
@@ -748,10 +846,16 @@ impl eframe::App for App {
     }
 }
 
-/// Sidebar entry: a capsule that fills with the accent colour when selected.
-fn nav_item(ui: &mut egui::Ui, palette: &Palette, label: &str, selected: bool) -> egui::Response {
+/// Sidebar entry: a rounded row with a vector icon and clipped label.
+fn nav_item(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    icon: crate::icons::Icon,
+    label: &str,
+    selected: bool,
+) -> egui::Response {
     let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 36.0), Sense::click());
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), Sense::click());
 
     let fill = if selected {
         palette.accent
@@ -760,18 +864,34 @@ fn nav_item(ui: &mut egui::Ui, palette: &Palette, label: &str, selected: bool) -
     } else {
         Color32::TRANSPARENT
     };
-    ui.painter().rect_filled(rect, CornerRadius::same(18), fill);
+    ui.painter().rect_filled(rect, CornerRadius::same(10), fill);
 
+    let icon_color = if selected {
+        palette.on_accent
+    } else {
+        palette.text_secondary
+    };
     let text_color = if selected {
         palette.on_accent
     } else {
         palette.text_primary
     };
-    ui.painter().text(
-        rect.left_center() + egui::vec2(16.0, 0.0),
+    crate::icons::paint(
+        ui.painter(),
+        icon,
+        egui::pos2(rect.left() + 18.0, rect.center().y),
+        14.0,
+        icon_color,
+    );
+    let label_rect = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + 32.0, rect.top()),
+        egui::pos2(rect.right() - 8.0, rect.bottom()),
+    );
+    ui.painter().with_clip_rect(label_rect).text(
+        egui::pos2(label_rect.left(), rect.center().y),
         Align2::LEFT_CENTER,
         label,
-        FontId::proportional(14.0),
+        FontId::proportional(13.5),
         text_color,
     );
 

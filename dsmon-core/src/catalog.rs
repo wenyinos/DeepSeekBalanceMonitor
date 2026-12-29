@@ -52,6 +52,16 @@ pub struct PlatformMeta {
     pub implemented: bool,
 }
 
+impl PlatformMeta {
+    /// Primary quota window used for subscription history and cycle charts.
+    /// Matches [`crate::model::main_window`]'s priority order.
+    pub fn primary_window(self) -> Option<&'static str> {
+        ["total", "monthly", "weekly", "5h"]
+            .into_iter()
+            .find(|window| self.windows.contains(window))
+    }
+}
+
 /// Every platform the application lists, implemented or not.
 pub const PLATFORMS: [PlatformMeta; 15] = [
     PlatformMeta {
@@ -288,5 +298,26 @@ mod tests {
             assert_eq!(Mode::from_config(mode.as_config()), Some(mode));
         }
         assert_eq!(Mode::from_config("nonsense"), None);
+    }
+
+    #[test]
+    fn package_platforms_have_a_primary_window() {
+        assert_eq!(find("codearts").unwrap().primary_window(), Some("total"));
+        assert_eq!(
+            find("opencode_go").unwrap().primary_window(),
+            Some("monthly")
+        );
+        assert_eq!(
+            find("minimax_token_cn").unwrap().primary_window(),
+            Some("weekly")
+        );
+        assert_eq!(find("deepseek").unwrap().primary_window(), None);
+        for meta in PLATFORMS.iter().filter(|meta| meta.mode == Mode::Package) {
+            assert!(
+                meta.primary_window().is_some(),
+                "{} must declare a primary window",
+                meta.key
+            );
+        }
     }
 }

@@ -426,6 +426,20 @@ pub struct DailyUsage {
     pub used: f64,
 }
 
+/// Consumption aggregated over one billing cycle.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CycleUsage {
+    /// First day of the cycle (inclusive).
+    pub start: NaiveDate,
+    /// Last day of the cycle (inclusive).
+    pub end: NaiveDate,
+    /// Sum of positive rises inside this cycle.
+    pub total: f64,
+    /// One entry per calendar day from `start` through `end.min(today)`,
+    /// with zero on idle days so the time axis stays even.
+    pub days: Vec<DailyUsage>,
+}
+
 /// One stretch of readings that shared a service status.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StatusSpan {
@@ -612,6 +626,104 @@ pub fn cycle_start(today: NaiveDate, billing_day: u8) -> NaiveDate {
             date_in_month(year, month, day).unwrap_or(today)
         }
     }
+}
+
+fn next_cycle_start(start: NaiveDate, billing_day: u8) -> NaiveDate {
+    let day = u32::from(billing_day.clamp(1, crate::config::MAX_BILLING_DAY));
+    let (year, month) = if start.month() == 12 {
+        (start.year() + 1, 1)
+    } else {
+        (start.year(), start.month() + 1)
+    };
+    date_in_month(year, month, day).unwrap_or(start)
+}
+
+/// Inclusive last day of the billing cycle starting at `start`.
+pub fn cycle_end(start: NaiveDate, billing_day: u8) -> NaiveDate {
+    next_cycle_start(start, billing_day)
+        .pred_opt()
+        .unwrap_or(start)
+}
+
+/// Splits subscription readings into billing cycles according to `billing_day`,
+/// filling idle calendar days with zero so bar charts keep an even time axis.
+pub fn cycle_usages(
+    points: &[SubscriptionPoint],
+    billing_day: u8,
+    today: NaiveDate,
+) -> Vec<CycleUsage> {
+    if points.len() < 2 {
+        return Vec::new();
+    }
+
+    let mut daily_map: BTreeMap<NaiveDate, f64> = BTreeMap::new();
+    let mut seen_cycles: std::collections::BTreeSet<NaiveDate> = std::collections::BTreeSet::new();
+    let mut previous: Option<f64> = None;
+
+    for point in points {
+        let Some(date_text) = point.timestamp.get(..10) else {
+            continue;
+        };
+        let Ok(date) = NaiveDate::parse_from_str(date_text, "%Y-%m-%d") else {
+            continue;
+        };
+        if let Some(prev) = previous {
+            let rise = point.used - prev;
+            if rise > 0.0 {
+                *daily_map.entry(date).or_insert(0.0) += rise;
+            }
+        }
+        previous = Some(point.used);
+        if date <= today {
+            seen_cycles.insert(cycle_start(date, billing_day));
+        }
+    }
+
+    let Some(&first_cycle) = seen_cycles.iter().next() else {
+        return Vec::new();
+    };
+    let current_start = cycle_start(today, billing_day);
+    let mut cycles = Vec::new();
+    let mut cursor = first_cycle;
+    let mut steps = 0usize;
+
+    while cursor <= current_start && steps < 24 {
+        steps += 1;
+        if seen_cycles.contains(&cursor) || cursor == current_start {
+            let end = cycle_end(cursor, billing_day);
+            let visible_end = end.min(today);
+            if visible_end >= cursor {
+                let mut days = Vec::new();
+                let mut total = 0.0;
+                let mut day = cursor;
+                while day <= visible_end {
+                    let used = daily_map.get(&day).copied().unwrap_or(0.0);
+                    total += used;
+                    days.push(DailyUsage {
+                        date: day.format("%Y-%m-%d").to_string(),
+                        used,
+                    });
+                    let Some(next) = day.succ_opt() else {
+                        break;
+                    };
+                    day = next;
+                }
+                cycles.push(CycleUsage {
+                    start: cursor,
+                    end,
+                    total,
+                    days,
+                });
+            }
+        }
+        let next = next_cycle_start(cursor, billing_day);
+        if next <= cursor {
+            break;
+        }
+        cursor = next;
+    }
+
+    cycles
 }
 
 /// The given day of a month, or that month's last day when it is shorter.
@@ -1058,6 +1170,76 @@ mod tests {
         // And the date itself is honoured when the month is long enough.
         assert_eq!(cycle_start(day(2026, 1, 31), 31), day(2026, 1, 31));
         assert_eq!(cycle_start(day(2026, 3, 31), 31), day(2026, 3, 31));
+    }
+
+    #[test]
+    fn cycle_end_spans_to_the_day_before_the_next_billing_date() {
+        let day = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
+        assert_eq!(cycle_end(day(2026, 12, 12), 12), day(2027, 1, 11));
+        assert_eq!(cycle_end(day(2026, 4, 1), 1), day(2026, 4, 30));
+        assert_eq!(cycle_end(day(2026, 1, 31), 31), day(2026, 2, 27));
+        assert_eq!(cycle_end(day(2026, 2, 28), 31), day(2026, 3, 30));
+    }
+
+    #[test]
+    fn cycle_usages_splits_readings_by_billing_day_and_fills_idle_days() {
+        let points = vec![
+            SubscriptionPoint {
+                timestamp: "2026-11-16 09:00:00".to_owned(),
+                used: 10.0,
+                cap: 100.0,
+            },
+            SubscriptionPoint {
+                timestamp: "2026-11-16 12:00:00".to_owned(),
+                used: 18.0,
+                cap: 100.0,
+            },
+            SubscriptionPoint {
+                timestamp: "2026-12-15 08:00:00".to_owned(),
+                used: 2.0,
+                cap: 100.0,
+            },
+            SubscriptionPoint {
+                timestamp: "2026-12-17 10:00:00".to_owned(),
+                used: 7.0,
+                cap: 100.0,
+            },
+        ];
+        let today = NaiveDate::from_ymd_opt(2026, 12, 18).unwrap();
+        let cycles = cycle_usages(&points, 15, today);
+        assert_eq!(cycles.len(), 2);
+        assert_eq!(
+            cycles[0].start,
+            NaiveDate::from_ymd_opt(2026, 11, 15).unwrap()
+        );
+        assert_eq!(
+            cycles[0].end,
+            NaiveDate::from_ymd_opt(2026, 12, 14).unwrap()
+        );
+        assert!((cycles[0].total - 8.0).abs() < 1e-6);
+        assert_eq!(cycles[0].days.len(), 30);
+        assert_eq!(cycles[0].days[0].used, 0.0);
+        assert!((cycles[0].days[1].used - 8.0).abs() < 1e-6);
+        assert_eq!(
+            cycles[1].start,
+            NaiveDate::from_ymd_opt(2026, 12, 15).unwrap()
+        );
+        assert!((cycles[1].total - 5.0).abs() < 1e-6);
+        assert_eq!(cycles[1].days.len(), 4);
+        assert_eq!(cycles[1].days[1].used, 0.0);
+        assert!((cycles[1].days[2].used - 5.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cycle_usages_returns_empty_for_fewer_than_two_readings() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 18).unwrap();
+        assert!(cycle_usages(&[], 1, today).is_empty());
+        let one = vec![SubscriptionPoint {
+            timestamp: "2026-12-18 10:00:00".to_owned(),
+            used: 12.0,
+            cap: 100.0,
+        }];
+        assert!(cycle_usages(&one, 1, today).is_empty());
     }
 
     #[test]
