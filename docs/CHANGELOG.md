@@ -2,6 +2,41 @@
 
 All notable changes to DeepSeek Balance Monitor are documented here.
 
+## Rust v2.5.0 (2026-12-29)
+
+### Added
+
+- **Vector icon module (`dsmon-ui/src/icons.rs`)**: all main-window navigation items and action
+  buttons are drawn as crisp `egui::Painter` vector icons instead of Unicode characters (`×`, `☀`,
+  `🌙`), eliminating missing-glyph boxes across Linux and Windows fonts.
+- **Settings 3-step setup guide & direct platform console links**: new setups open an expandable
+  quick-start card (including a shortcut to 1.x import); every platform picker and account row
+  provides a console link button opening the provider's official `console_url` to obtain API keys.
+- **Per-subscription monthly reset day (`billing_day`) and billing-cycle charts**: every
+  subscription account can set its monthly reset day (1–31) directly on the subscription card or in
+  Settings (falling back to the monthly API reset date when unset); history is split into billing
+  cycles with idle days filled (`cycle_usages`) and can switch between daily bars in the selected
+  cycle and cross-cycle totals.
+
+### Changed
+
+- **Main window layout & density**: narrower 176 px sidebar with icons, full-width day/night toggle
+  and version/update footer; Overview uses a top summary bar and adaptive 1/2/3-column cards with
+  multi-window bars for subscriptions; Balance status pairs single-account health and trend summary
+  beside the balance card and folds range/currency/account filters plus CSV export into the chart
+  header; Settings switches to three icon tabs (Accounts & Keys / General & Alerts / Data & About)
+  with persistent Save/Cancel buttons, unsaved-change indicator, two-column General/Data layouts,
+  distinct rounded account sub-cards and semantic key placeholders.
+- **Unified compact subscription cards**: quota bars and the embedded billing-cycle bar chart now
+  live inside a single compact card per subscription, removing the separate chart card underneath.
+
+### Fixed
+
+- **CodeArts and MiniMax subscription charts showing "Not enough readings"**:
+  `subscriptions::State::reload` now queries `PlatformMeta::primary_window()` (`"total"` for
+  CodeArts, `"weekly"` for MiniMax, `"monthly"` for others) over up to 180 days instead of
+  hardcoding `"monthly"`, and reloads when new snapshots arrive while viewing Subscriptions.
+
 ## Rust v2.4.7 (2026-12-28)
 
 ### Fixed

@@ -1,4 +1,4 @@
-# DeepSeek Balance Monitor 2.4.7
+# DeepSeek Balance Monitor 2.5.0
 
 A desktop application for Windows and Linux that keeps an eye on your DeepSeek account — and on
 the other providers it knows — from the system tray. One Rust application, one user interface,
@@ -38,6 +38,13 @@ legend and 7×5 heat map layout, platform group fold arrows are drawn as vectors
 workflows now write the same complete release notes. It also tightens credential feedback: a new
 account whose key already belongs to another account is refused next to the AK/SK fields, and
 settings notices appear in the card that produced them.
+
+**2.5.0** redesigns the main window for higher density and clearer onboarding: navigation and
+buttons now use crisp painted vector icons instead of missing-glyph characters; Settings moves to
+three icon tabs with a 3-step setup guide and direct console links for obtaining keys; Overview,
+Balance and Subscriptions remove spare whitespace; and each subscription uses a single compact card
+combining quota bars with a billing-cycle bar chart, manual per-account monthly reset day (1–31),
+and fixed CodeArts / MiniMax chart queries via `primary_window()`.
 
 ![Overview and desktop widget](assets/preview_overview.png)
 
@@ -160,7 +167,7 @@ Toolchain: stable. The Linux packages are built in a Debian 12 container so the 
 glibc 2.36 floor:
 
 ```bash
-packaging/build-packages.sh 2.4.7 arm64 target/release/dsmon2 dist
+packaging/build-packages.sh 2.5.0 arm64 target/release/dsmon2 dist
 ```
 
 See [CHANGELOG.md](docs/CHANGELOG.md) for what changed in this version.
