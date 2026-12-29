@@ -354,33 +354,7 @@ fn plan_card(
                 });
 
                 // Embedded cycle usage chart inside the same card.
-                let points = state
-                    .history
-                    .get(&account.id)
-                    .map(Vec::as_slice)
-                    .unwrap_or_default();
-                let is_credits = meta.key == "codearts";
-                let uses_raw = !is_credits
-                    && points
-                        .last()
-                        .is_some_and(|p| (p.cap - 100.0).abs() > 0.01 && p.cap > 0.0);
-                let unit = if is_credits {
-                    view.text("credits_unit")
-                } else if uses_raw {
-                    ""
-                } else {
-                    "%"
-                };
-                embedded_chart_section(
-                    ui,
-                    view,
-                    state,
-                    &account.id,
-                    points,
-                    active_day,
-                    today,
-                    unit,
-                );
+                embedded_chart_section(ui, view, state, meta, &account.id, active_day, today);
             }
             Some(Subscription::Failed(error)) => {
                 let message = format!("{} {error}", view.text("package_refresh_failed"));
@@ -550,19 +524,36 @@ fn pace_line(
 }
 
 /// Compact billing-cycle usage chart embedded at the bottom of a plan card.
-#[allow(clippy::too_many_arguments)]
 fn embedded_chart_section(
     ui: &mut egui::Ui,
     view: &View<'_>,
     state: &mut State,
+    meta: &PlatformMeta,
     account_id: &str,
-    points: &[SubscriptionPoint],
     billing_day: u8,
     today: NaiveDate,
-    unit: &str,
 ) {
     let palette = view.palette;
-    let cycles = cycle_usages(points, billing_day, today);
+    let (cycles, unit) = {
+        let points = state
+            .history
+            .get(account_id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let is_credits = meta.key == "codearts";
+        let uses_raw = !is_credits
+            && points
+                .last()
+                .is_some_and(|p| (p.cap - 100.0).abs() > 0.01 && p.cap > 0.0);
+        let unit = if is_credits {
+            view.text("credits_unit")
+        } else if uses_raw {
+            ""
+        } else {
+            "%"
+        };
+        (cycle_usages(points, billing_day, today), unit)
+    };
     let show_cycles = state.show_cycles.get(account_id).copied().unwrap_or(false);
     let max_offset = cycles.len().saturating_sub(1);
     let offset = state
