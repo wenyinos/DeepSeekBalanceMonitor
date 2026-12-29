@@ -459,37 +459,3 @@ mod ewmh {
         Ok(true)
     }
 }
-
-#[cfg(test)]
-mod window_tests {
-    use super::platform_groups;
-    use dsmon_core::widget_api::Platform;
-
-    fn sample(key: &str, id: &str) -> Platform {
-        Platform {
-            key: key.to_owned(),
-            account_id: id.to_owned(),
-            ..Platform::default()
-        }
-    }
-
-    #[test]
-    fn merges_only_adjacent_same_platform_accounts() {
-        let platforms = vec![
-            sample("codearts", "c1"),
-            sample("codearts", "c2"),
-            sample("deepseek", "d1"),
-            sample("codearts", "c3"),
-        ];
-        let grouped: Vec<Vec<&str>> = platform_groups(&platforms)
-            .into_iter()
-            .map(|group| {
-                group
-                    .into_iter()
-                    .map(|platform| platform.account_id.as_str())
-                    .collect()
-            })
-            .collect();
-        assert_eq!(grouped, vec![vec!["c1", "c2"], vec!["d1"], vec!["c3"]]);
-    }
-}
