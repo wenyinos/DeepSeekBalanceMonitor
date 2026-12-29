@@ -91,12 +91,12 @@
 | `platforms[].windows[]` | 数组 | 额度窗口：`name_key`（i18n 键）、`usage_percent`、`reset_in_sec` |
 | `platforms[].service_status` | 字符串｜缺省 | 平台自己的状态页指示（取值见 §7.4）。**只有有状态页的平台携带**（DeepSeek、MiniMax），其余省略；客户端按缺失画「无状态行」 |
 | `platforms[].series[]` | 数组 | **余额曲线**，按 `days` 截取，**降采样到 ≤240 点**；`t` 秒级时间戳、`v` 总余额 |
-| `platforms[].daily[]` | 数组 | 每日用量（热力图）：`date`（`YYYY-MM-DD`）、`used`、`weekday`（0=周一，客户端据此排版，仍不需要日期库） |
+| `platforms[].daily[]` | 数组 | 每日用量（热力图，覆盖最近 **36 天** / 5 周，对应 `HEATMAP_DAYS = 36`）：`date`（`YYYY-MM-DD`）、`used`、`weekday`（0=周一，客户端据此排版，仍不需要日期库） |
 | `platforms[].today_spend` | 对象｜null | **该账户**今天已经花掉的金额，字段同顶层 `today_spend`；没有可比数据时省略 |
 
 ### 1.4 不变式 🔒
 
-1. **只含已配置账户**（该账户有密钥，且 `show_in_widget` 为真），顺序按 `config.json` 里 `accounts` 的顺序；同一个 `key` 可以有多条（同一平台的多个 key），一个账户都没有就是空数组。
+1. **只含已配置账户**（该账户有密钥，且 `show_in_widget` 为真），顺序优先按 `config.json` 的 `widget_order` 排列，未列入的新账户按 `accounts` 原顺序追加；同一个 `key` 可以有多条（同一平台的多个 key），小工具只合并**相邻**同平台条目以尊重自定义顺序，一个账户都没有就是空数组。
 2. **窗口名给键、不给成品文案**：`name_key` ∈ {`window_5h`, `window_weekly`, `window_monthly`,
    `window_monthly_code`, `window_total`, `window_basic`, `window_on_demand`, `window_bonus`}，由客户端翻译（客户端与
    主程序共用同一张 i18n 表）。
