@@ -56,14 +56,14 @@ impl PlatformMeta {
     /// Primary quota window used for subscription history and cycle charts.
     /// Matches [`crate::model::main_window`]'s priority order.
     pub fn primary_window(self) -> Option<&'static str> {
-        ["total", "monthly", "weekly", "5h"]
+        ["total", "monthly", "monthly_code", "weekly", "5h"]
             .into_iter()
             .find(|window| self.windows.contains(window))
     }
 }
 
 /// Every platform the application lists, implemented or not.
-pub const PLATFORMS: [PlatformMeta; 15] = [
+pub const PLATFORMS: [PlatformMeta; 23] = [
     PlatformMeta {
         key: "deepseek",
         display_name: "DeepSeek",
@@ -184,13 +184,77 @@ pub const PLATFORMS: [PlatformMeta; 15] = [
         console_url: "https://openrouter.ai/settings/keys",
         implemented: true,
     },
+    PlatformMeta {
+        key: "mimo",
+        display_name: "Xiaomi MiMo",
+        mode: Mode::Payg,
+        windows: &[],
+        console_url: "https://platform.xiaomimimo.com/#/console/api-keys",
+        implemented: true,
+    },
+    PlatformMeta {
+        key: "mimo_token_plan",
+        display_name: "Xiaomi MiMo Token Plan",
+        mode: Mode::Package,
+        windows: &["total"],
+        console_url: "https://platform.xiaomimimo.com/#/console/plan-manage",
+        implemented: true,
+    },
+    PlatformMeta {
+        key: "kimi_coding_cn",
+        display_name: "Kimi For Coding (CN)",
+        mode: Mode::Package,
+        windows: &["5h", "weekly", "monthly", "monthly_code"],
+        console_url: "https://www.kimi.com/code/console",
+        implemented: true,
+    },
+    PlatformMeta {
+        key: "kimi_coding_global",
+        display_name: "Kimi For Coding (Global)",
+        mode: Mode::Package,
+        windows: &["5h", "weekly", "monthly", "monthly_code"],
+        console_url: "https://www.kimi.ai/code/console",
+        implemented: true,
+    },
+    PlatformMeta {
+        key: "stepfun_plan_cn",
+        display_name: "StepFun Step Plan (CN)",
+        mode: Mode::Package,
+        windows: &["5h", "weekly", "total"],
+        console_url: "https://platform.stepfun.com",
+        implemented: true,
+    },
+    PlatformMeta {
+        key: "stepfun_plan_global",
+        display_name: "StepFun Step Plan (Global)",
+        mode: Mode::Package,
+        windows: &["5h", "weekly", "total"],
+        console_url: "https://platform.stepfun.ai",
+        implemented: true,
+    },
+    PlatformMeta {
+        key: "glm_payg_cn",
+        display_name: "GLM Balance (CN)",
+        mode: Mode::Payg,
+        windows: &[],
+        console_url: "https://open.bigmodel.cn",
+        implemented: true,
+    },
+    PlatformMeta {
+        key: "glm_payg_global",
+        display_name: "GLM Balance (Global)",
+        mode: Mode::Payg,
+        windows: &[],
+        console_url: "https://z.ai",
+        implemented: true,
+    },
 ];
 
 /// Currencies reported by platforms that only deal in one.
 pub fn default_currency(key: &str) -> &'static str {
     match key {
-        "kimi_token_cn" | "stepfun_token_cn" => "CNY",
-        "kimi_token_global" | "stepfun_token_global" | "openrouter" => "USD",
+        "kimi_token_cn" | "stepfun_token_cn" | "glm_payg_cn" | "mimo" => "CNY",
+        "kimi_token_global" | "stepfun_token_global" | "glm_payg_global" | "openrouter" => "USD",
         _ => "CNY",
     }
 }
@@ -216,6 +280,7 @@ pub fn window_label_key(window: &str) -> &'static str {
         "5h" => "window_5h",
         "weekly" => "window_weekly",
         "monthly" => "window_monthly",
+        "monthly_code" => "window_monthly_code",
         "total" => "window_total",
         "basic" => "window_basic",
         "on_demand" => "window_on_demand",
@@ -286,6 +351,14 @@ mod tests {
                 "stepfun_token_cn",
                 "stepfun_token_global",
                 "openrouter",
+                "mimo",
+                "mimo_token_plan",
+                "kimi_coding_cn",
+                "kimi_coding_global",
+                "stepfun_plan_cn",
+                "stepfun_plan_global",
+                "glm_payg_cn",
+                "glm_payg_global",
             ],
             "the list is what the interface offers; a new client belongs here"
         );
@@ -310,6 +383,18 @@ mod tests {
         assert_eq!(
             find("minimax_token_cn").unwrap().primary_window(),
             Some("weekly")
+        );
+        assert_eq!(
+            find("mimo_token_plan").unwrap().primary_window(),
+            Some("total")
+        );
+        assert_eq!(
+            find("kimi_coding_cn").unwrap().primary_window(),
+            Some("monthly")
+        );
+        assert_eq!(
+            find("stepfun_plan_cn").unwrap().primary_window(),
+            Some("total")
         );
         assert_eq!(find("deepseek").unwrap().primary_window(), None);
         for meta in PLATFORMS.iter().filter(|meta| meta.mode == Mode::Package) {

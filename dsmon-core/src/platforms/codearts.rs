@@ -19,7 +19,9 @@ use aws_lc_rs::hmac;
 use chrono::Utc;
 use serde_json::Value;
 
-use super::{http_client, sanitize_message};
+use super::{
+    clean_header_token, http_client, read_limited_text, sanitize_message, JSON_BODY_LIMIT,
+};
 use crate::model::{PackageQuota, QuotaWindow};
 
 const HOST: &str = "snap-access.cn-north-4.myhuaweicloud.com";
@@ -45,11 +47,11 @@ pub fn split_credentials(raw: &str) -> Result<(String, String), String> {
     let Some((ak, sk)) = pair else {
         return Err("CodeArts needs an AK and an SK (two lines, or AK:SK).".to_owned());
     };
-    let (ak, sk) = (ak.trim(), sk.trim());
+    let (ak, sk) = (clean_header_token(ak), sk.trim());
     if ak.is_empty() || sk.is_empty() {
         return Err("CodeArts needs both an AK and an SK.".to_owned());
     }
-    Ok((ak.to_owned(), sk.to_owned()))
+    Ok((ak, sk.to_owned()))
 }
 
 /// Reads the account's credit buckets.
@@ -73,12 +75,14 @@ pub fn fetch_quota(credentials: &str, http_proxy: &str) -> Result<PackageQuota, 
         request = request.header(*name, value.as_str());
     }
 
-    let response = request
-        .send()
-        .map_err(|error| format!("CodeArts request failed: {error}"))?;
+    let response = request.send().map_err(|error| {
+        format!(
+            "CodeArts request failed: {}",
+            sanitize_message(&error.to_string())
+        )
+    })?;
     let status = response.status();
-    let text = response
-        .text()
+    let text = read_limited_text(response, JSON_BODY_LIMIT)
         .map_err(|error| format!("CodeArts response could not be read: {error}"))?;
 
     if !status.is_success() {

@@ -1,21 +1,28 @@
 //! OpenCode Go usage endpoint.
 //!
 //! The Console's own Go page reads exact meters from
-//! `console/api/go/status`; the public `/zen/go/v1/usage` endpoint only reports
-//! floored integer percentages. The Console endpoint is tried first and a
-//! failure falls back to the public endpoint unchanged.
+//! `console/api/go/status`; the public usage endpoint only reports floored
+//! integer percentages (currently `/inference/go/v1/usage`, legacy
+//! `/zen/go/v1/usage`). The Console endpoint is tried first and any failure
+//! falls back to the public endpoint.
 
 use std::time::Duration;
 
 use chrono::{DateTime, Local};
+use reqwest::StatusCode;
 use serde::Deserialize;
+use serde_json::Value;
 
-use super::{http_client, sanitize_message};
-use crate::model::{
-    deserialize_number, OpenCodeGoApiResponse, OpenCodeGoApiWindow, PackageQuota, QuotaWindow,
+use super::{
+    clean_header_token, http_client, json_f64, parse_reset_seconds, read_limited_text,
+    sanitize_message, JSON_BODY_LIMIT,
 };
+use crate::model::{deserialize_number, PackageQuota, QuotaWindow};
 
-const USAGE_URL: &str = "https://opencode.ai/zen/go/v1/usage";
+const USAGE_URLS: [&str; 2] = [
+    "https://opencode.ai/inference/go/v1/usage",
+    "https://opencode.ai/zen/go/v1/usage",
+];
 const CONSOLE_STATUS_URL: &str = "https://opencode.ai/console/api/go/status";
 /// One US dollar is 100,000,000 micro-cents.
 const MICRO_CENTS_PER_DOLLAR: f64 = 100_000_000.0;
@@ -38,55 +45,115 @@ fn fetch_console_quota(api_key: &str, http_proxy: &str) -> Result<PackageQuota, 
     let response = client
         .get(CONSOLE_STATUS_URL)
         .header("Accept", "application/json")
-        .header("Authorization", format!("Bearer {}", api_key.trim()))
+        .header(
+            "Authorization",
+            format!("Bearer {}", clean_header_token(api_key)),
+        )
         .send()
-        .map_err(|error| format!("OpenCode Go console request failed: {error}"))?;
+        .map_err(|error| {
+            format!(
+                "OpenCode Go console request failed: {}",
+                sanitize_message(&error.to_string())
+            )
+        })?;
 
-    if !response.status().is_success() {
-        let status = response.status();
-        let text = response.text().unwrap_or_default();
+    let status = response.status();
+    if !status.is_success() {
+        let text = read_limited_text(response, JSON_BODY_LIMIT).unwrap_or_default();
         let message = parse_api_error(&text).unwrap_or_else(|| sanitize_message(&text));
         return Err(format!("OpenCode Go console error {status}: {message}"));
     }
 
-    let text = response
-        .text()
+    let text = read_limited_text(response, JSON_BODY_LIMIT)
         .map_err(|error| format!("OpenCode Go console response read failed: {error}"))?;
     parse_console_status(&text, Local::now().timestamp())
 }
 
 fn fetch_usage_quota(api_key: &str, http_proxy: &str) -> Result<PackageQuota, String> {
     let client = http_client(Duration::from_secs(10), http_proxy)?;
-    let response = client
-        .get(USAGE_URL)
-        .header("Accept", "application/json")
-        .header("Authorization", format!("Bearer {}", api_key.trim()))
-        .send()
-        .map_err(|error| format!("OpenCode Go request failed: {error}"))?;
+    let token = clean_header_token(api_key);
+    let mut last_error = "OpenCode Go API returned no response.".to_owned();
 
-    if !response.status().is_success() {
+    for (index, url) in USAGE_URLS.iter().enumerate() {
+        let response = client
+            .get(*url)
+            .header("Accept", "application/json")
+            .header("Authorization", format!("Bearer {token}"))
+            .send()
+            .map_err(|error| {
+                format!(
+                    "OpenCode Go request failed: {}",
+                    sanitize_message(&error.to_string())
+                )
+            })?;
+
         let status = response.status();
-        let text = response.text().unwrap_or_default();
-        let message = parse_api_error(&text).unwrap_or_else(|| sanitize_message(&text));
-        return Err(format!("OpenCode Go API error {status}: {message}"));
+        if status == StatusCode::UNAUTHORIZED {
+            return Err("Invalid OpenCode Go API key (401 Unauthorized).".to_owned());
+        }
+        if status == StatusCode::FORBIDDEN {
+            return Err(
+                "OpenCode Go API key is valid but has no active Go subscription (403 Forbidden)."
+                    .to_owned(),
+            );
+        }
+        if status == StatusCode::NOT_FOUND && index + 1 < USAGE_URLS.len() {
+            last_error = format!("OpenCode Go API error {status}");
+            continue;
+        }
+        if !status.is_success() {
+            let text = read_limited_text(response, JSON_BODY_LIMIT).unwrap_or_default();
+            let message = parse_api_error(&text).unwrap_or_else(|| sanitize_message(&text));
+            return Err(format!("OpenCode Go API error {status}: {message}"));
+        }
+
+        let text = read_limited_text(response, JSON_BODY_LIMIT)
+            .map_err(|error| format!("OpenCode Go response read failed: {error}"))?;
+        return parse_usage_response(&text, Local::now().timestamp());
     }
 
-    let payload: OpenCodeGoApiResponse = response
-        .error_for_status()
-        .map_err(|error| error.to_string())?
-        .json()
-        .map_err(|error| format!("OpenCode Go JSON parse failed: {error}"))?;
+    Err(last_error)
+}
 
-    let now = Local::now().timestamp();
+/// Defensively parses the public usage response window by window.
+fn parse_usage_response(payload: &str, now: i64) -> Result<PackageQuota, String> {
+    let body: Value = serde_json::from_str(payload).map_err(|error| {
+        format!(
+            "OpenCode Go JSON parse failed: {}",
+            sanitize_message(&error.to_string())
+        )
+    })?;
+    let usage = body
+        .get("usage")
+        .ok_or_else(|| "OpenCode Go API returned no usage windows.".to_owned())?;
+
     let mut quota = PackageQuota::new();
-    for (name, window) in [
-        ("5h", payload.usage.rolling),
-        ("weekly", payload.usage.weekly),
-        ("monthly", payload.usage.monthly),
+    for (field, name) in [
+        ("rolling", "5h"),
+        ("weekly", "weekly"),
+        ("monthly", "monthly"),
     ] {
-        if let Some(window) = window {
-            quota.insert(name.to_owned(), window_to_usage(window, now));
-        }
+        let Some(window) = usage.get(field) else {
+            continue;
+        };
+        let Some(percent) = window.get("percent").and_then(json_f64) else {
+            continue;
+        };
+        let percent = percent.clamp(0.0, 100.0);
+        // When percent is 0, the upstream `resetsAt` is a placeholder
+        // (`now + window duration`), not a real countdown.
+        let reset_in_sec = if percent > 0.0 {
+            window
+                .get("resetsAt")
+                .map(|value| parse_reset_seconds(value, now))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        quota.insert(
+            name.to_owned(),
+            QuotaWindow::from_percent(percent, reset_in_sec),
+        );
     }
 
     if quota.is_empty() {
@@ -99,8 +166,12 @@ fn fetch_usage_quota(api_key: &str, http_proxy: &str) -> Result<PackageQuota, St
 /// public endpoint. The percentages here come from the exact micro-cent
 /// meters, not from the API's rounded integers.
 fn parse_console_status(payload: &str, now: i64) -> Result<PackageQuota, String> {
-    let status: ConsoleStatus = serde_json::from_str(payload)
-        .map_err(|error| format!("OpenCode Go console JSON parse failed: {error}"))?;
+    let status: ConsoleStatus = serde_json::from_str(payload).map_err(|error| {
+        format!(
+            "OpenCode Go console JSON parse failed: {}",
+            sanitize_message(&error.to_string())
+        )
+    })?;
 
     if let Some(product) = status.product.as_deref() {
         if !CONSOLE_PRODUCTS.contains(&product) {
@@ -115,20 +186,27 @@ fn parse_console_status(payload: &str, now: i64) -> Result<PackageQuota, String>
     let meters = meters.ok_or_else(|| "OpenCode Go console: no meters.".to_owned())?;
 
     let mut quota = PackageQuota::new();
-    for (name, meter, fallback_reset) in [
-        ("5h", meters.five_hour, None),
-        ("weekly", meters.week, None),
-        ("monthly", meters.month, ends_at.as_deref()),
+    for (name, meter, fallback_reset, rolling) in [
+        ("5h", meters.five_hour, None, true),
+        ("weekly", meters.week, None, true),
+        ("monthly", meters.month, ends_at.as_deref(), false),
     ] {
         let Some(meter) = meter else {
             continue;
         };
-        if meter.limit_micro_cents <= 0.0 {
+        if !meter.limit_micro_cents.is_finite()
+            || meter.limit_micro_cents <= 0.0
+            || !meter.used_micro_cents.is_finite()
+        {
             continue;
         }
         let cap = meter.limit_micro_cents / MICRO_CENTS_PER_DOLLAR;
         let used = (meter.used_micro_cents / MICRO_CENTS_PER_DOLLAR).max(0.0);
-        let reset_in_sec = reset_seconds(meter.resets_at.as_deref(), fallback_reset, now);
+        let reset_in_sec = if rolling && used <= 0.0 {
+            0
+        } else {
+            reset_seconds(meter.resets_at.as_deref(), fallback_reset, now)
+        };
         quota.insert(
             name.to_owned(),
             QuotaWindow::from_pool(used, cap, reset_in_sec),
@@ -185,21 +263,14 @@ struct ConsoleMeter {
     resets_at: Option<String>,
 }
 
-fn window_to_usage(window: OpenCodeGoApiWindow, now: i64) -> QuotaWindow {
-    let usage_percent = window.percent.clamp(0.0, 100.0);
-    let reset_in_sec = reset_seconds(window.resets_at.as_deref(), None, now);
-
-    QuotaWindow::from_percent(usage_percent, reset_in_sec)
-}
-
 /// The endpoint reports failures as `{"error": {"message": ...}}`.
 fn parse_api_error(text: &str) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let value: Value = serde_json::from_str(text).ok()?;
     value
         .get("error")?
         .get("message")?
         .as_str()
-        .map(str::to_owned)
+        .map(sanitize_message)
 }
 
 #[cfg(test)]
@@ -207,32 +278,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn converts_a_window_with_a_reset_time() {
-        let window = OpenCodeGoApiWindow {
-            percent: 42.5,
-            resets_at: Some("2026-01-01T00:00:00Z".to_owned()),
-        };
-        let reset_at = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+    fn parses_public_usage_windows_and_drops_zero_percent_reset() {
+        let now = DateTime::parse_from_rfc3339("2026-08-26T13:12:03Z")
             .unwrap()
             .timestamp();
-        let usage = window_to_usage(window, reset_at - 3600);
-        assert_eq!(usage.usage_percent, 42.5);
-        assert_eq!(usage.percent_remaining, 57.5);
-        assert_eq!(usage.reset_in_sec, 3600);
+        let payload = r#"{
+            "usage": {
+                "rolling": { "status": "ok", "percent": 0, "resetsAt": "2026-08-26T18:12:03.000Z" },
+                "weekly":  { "status": "ok", "percent": "42.5", "resetsAt": "2026-08-26T14:12:03.000Z" },
+                "monthly": { "status": "ok" }
+            }
+        }"#;
+        let quota = parse_usage_response(payload, now).expect("parses");
+        assert_eq!(quota["5h"].usage_percent, 0.0);
+        assert_eq!(quota["5h"].reset_in_sec, 0);
+        assert_eq!(quota["weekly"].usage_percent, 42.5);
+        assert_eq!(quota["weekly"].percent_remaining, 57.5);
+        assert_eq!(quota["weekly"].reset_in_sec, 3600);
+        assert!(!quota.contains_key("monthly"));
     }
 
     #[test]
-    fn clamps_and_tolerates_a_missing_reset_time() {
-        let usage = window_to_usage(
-            OpenCodeGoApiWindow {
-                percent: 150.0,
-                resets_at: None,
-            },
-            0,
-        );
-        assert_eq!(usage.usage_percent, 100.0);
-        assert_eq!(usage.percent_remaining, 0.0);
-        assert_eq!(usage.reset_in_sec, 0);
+    fn rejects_legacy_flat_shape_and_clamps_percent() {
+        let legacy = r#"{"useBalance":false,"rollingUsage":{"usagePercent":37}}"#;
+        assert!(parse_usage_response(legacy, 0).is_err());
+
+        let over = r#"{"usage":{"rolling":{"percent":150}}}"#;
+        let quota = parse_usage_response(over, 0).expect("parses");
+        assert_eq!(quota["5h"].usage_percent, 100.0);
+        assert_eq!(quota["5h"].percent_remaining, 0.0);
+        assert_eq!(quota["5h"].reset_in_sec, 0);
     }
 
     #[test]
@@ -249,7 +324,7 @@ mod tests {
                     },
                     "week": {
                         "limitMicroCents": "3000000000",
-                        "usedMicroCents": "519998995",
+                        "usedMicroCents": "0",
                         "resetsAt": "2026-12-14T00:00:00.000Z"
                     },
                     "month": {
@@ -271,7 +346,8 @@ mod tests {
         assert_eq!(five_hour.reset_in_sec, 3600);
 
         let weekly = quota.get("weekly").expect("weekly window");
-        assert!((weekly.usage_percent - 17.333_299_83).abs() < 1e-6);
+        assert_eq!(weekly.usage_percent, 0.0);
+        assert_eq!(weekly.reset_in_sec, 0);
 
         let monthly = quota.get("monthly").expect("monthly window");
         assert!((monthly.usage_percent - 99.127_320_68).abs() < 1e-6);

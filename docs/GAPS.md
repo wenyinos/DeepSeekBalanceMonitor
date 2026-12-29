@@ -38,9 +38,9 @@
 
 | 1.x 文档位置 | 内容 | 2.0 对应实现 |
 |---|---|---|
-| 68–70 行 | GLM 端点、Bearer 认证、401 回退裸 Key 一次、`TOKENS_LIMIT` 第 0/1 条→5h/weekly、`TIME_LIMIT`→monthly | `platforms/glm.rs`（有单测） |
-| 71–72 行 | OpenRouter 仅 Management Key 可用，无 `/key` 降级 | `platforms/openrouter.rs` |
-| 76–80 行 | Command Code 档位表（Go 10 / GOAT 70 / Pro 80 / Max 10× 150 / Max 20× 300 / Team Pro 40）与「由 5h/周 cap 反推月度 cap」 | `platforms/command_code.rs::monthly_cap` |
+| 68–70 行 | GLM 端点、裸 Key 认证（401 回退 Bearer 一次）、按 `unit`（3=5h / 6=weekly）识别窗口并兼容 `CREDIT_LIMIT` 与 `TIME_LIMIT`→monthly | `platforms/glm.rs`（有单测） |
+| 71–72 行 | OpenRouter 首选 `/credits`（Management Key），403 回退 `/key` 读取有限额普通 Key 剩余 | `platforms/openrouter.rs` |
+| 76–80 行 | Command Code 改用 4 步 `/alpha` 控制面接口实测总花费与剩余积分（不再使用硬编码档位表） | `platforms/command_code.rs` |
 | 83 行 | 窗口数据形状、`resetAt` 秒/毫秒归一、`used/cap` 兼容数字或数字字符串 | `QuotaWindow`、`epoch_to_reset_seconds`、`deserialize_number` |
 | 133–136 行 | payg 三字段映射；Kimi `available/voucher/cash`；StepFun `balance/total_cash_balance/total_voucher_balance` | `platforms/kimi.rs`、`platforms/stepfun.rs` |
 | 142 行 | 状态写入只写本平台，无状态页的平台写 NULL，**禁止借用首选平台状态** | 同规则（非 DeepSeek 记 `unknown`） |
@@ -54,7 +54,7 @@
 
 1. **版本号**：1.x 文档写到 v2.0.2（Python 线末版），本分支是 **2.5.0**（新增桌面小工具，
    详见 `WIDGET.md`）。
-2. **平台清单**：15 个（含 `command_code_goat`）→ **15 个**（不含 goat，新增 CodeArts）；
+2. **平台清单**：15 个（含 `command_code_goat`）→ **23 个**（新增 CodeArts、Xiaomi MiMo 按量/Token Plan、Kimi For Coding CN/Global、StepFun Step Plan CN/Global、GLM Balance CN/Global）；
    以 `catalog.rs` 的 `PLATFORMS` 为准。
 3. **额度口径相反**：1.x 以 `percent_remaining` 为主、`usage_percent` 派生、剩余可 >100% 不
    clamp；2.0 以 **`usage_percent` 为主**、`percent_remaining` 派生、统一 clamp 到 `[0,100]`，

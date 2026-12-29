@@ -9,13 +9,15 @@ use std::time::Duration;
 use chrono::Local;
 
 use super::{
-    epoch_to_reset_seconds, http_client, read_limited_text, sanitize_message, HTML_BODY_LIMIT,
-    JSON_BODY_LIMIT,
+    clean_header_token, epoch_to_reset_seconds, http_client, read_limited_text, sanitize_message,
+    HTML_BODY_LIMIT, JSON_BODY_LIMIT,
 };
 use crate::model::PackageQuota;
 
-const HOST_CN: &str = "https://www.minimaxi.com";
-const HOST_GLOBAL: &str = "https://www.minimax.io";
+const API_HOST_CN: &str = "https://api.minimaxi.com";
+const API_HOST_GLOBAL: &str = "https://api.minimax.io";
+const WEB_HOST_CN: &str = "https://www.minimaxi.com";
+const WEB_HOST_GLOBAL: &str = "https://www.minimax.io";
 const TOKEN_PATH: &str = "/v1/token_plan/remains";
 const CODING_PATH: &str = "/v1/api/openplatform/coding_plan/remains";
 
@@ -31,10 +33,18 @@ const RETRY_PAUSE: Duration = Duration::from_secs(1);
 /// The window of a plan that reports its usage as what is left.
 #[derive(Debug, Default, serde::Deserialize)]
 struct ApiRemains {
-    #[serde(default, deserialize_with = "crate::model::deserialize_number")]
-    current_interval_remaining_percent: f64,
-    #[serde(default, deserialize_with = "crate::model::deserialize_number")]
-    current_weekly_remaining_percent: f64,
+    #[serde(
+        default,
+        deserialize_with = "crate::model::deserialize_optional_number"
+    )]
+    current_interval_remaining_percent: Option<f64>,
+    #[serde(
+        default,
+        deserialize_with = "crate::model::deserialize_optional_number"
+    )]
+    current_weekly_remaining_percent: Option<f64>,
+    #[serde(default)]
+    current_weekly_status: Option<i64>,
     #[serde(
         default,
         deserialize_with = "crate::model::deserialize_optional_number"
@@ -53,31 +63,48 @@ pub fn fetch_quota(
     api_key: &str,
     http_proxy: &str,
 ) -> Result<PackageQuota, String> {
-    let path = if platform.starts_with("minimax_coding") {
-        CODING_PATH
-    } else {
-        TOKEN_PATH
-    };
-    let host = if platform.ends_with("_cn") {
-        HOST_CN
-    } else {
-        HOST_GLOBAL
+    let is_coding = platform.starts_with("minimax_coding");
+    let is_cn = platform.ends_with("_cn");
+    let path = if is_coding { CODING_PATH } else { TOKEN_PATH };
+    let hosts = match (is_coding, is_cn) {
+        (true, true) => [API_HOST_CN, WEB_HOST_CN],
+        (true, false) => [API_HOST_GLOBAL, WEB_HOST_GLOBAL],
+        (false, true) => [WEB_HOST_CN, API_HOST_CN],
+        (false, false) => [WEB_HOST_GLOBAL, API_HOST_GLOBAL],
     };
 
     let client = http_client(Duration::from_secs(10), http_proxy)?;
-
     let mut last = String::new();
-    for attempt in 1..=ATTEMPTS {
-        match ask(&client, host, path, api_key) {
-            Ok(quota) => return Ok(quota),
-            Err(error) => {
-                let again = attempt < ATTEMPTS && error.retryable();
-                last = error.into_message();
-                if !again {
-                    break;
+    for (host_index, host) in hosts.iter().enumerate() {
+        let mut try_fallback = false;
+        for attempt in 1..=ATTEMPTS {
+            match ask(&client, host, path, api_key) {
+                Ok(quota) => return Ok(quota),
+                Err(error) => {
+                    let can_fallback = host_index + 1 < hosts.len()
+                        && matches!(
+                            error,
+                            AskError::Transport(_)
+                                | AskError::Http {
+                                    status: reqwest::StatusCode::NOT_FOUND,
+                                    ..
+                                }
+                        );
+                    let again = attempt < ATTEMPTS && error.retryable();
+                    last = error.into_message();
+                    if can_fallback {
+                        try_fallback = true;
+                        break;
+                    }
+                    if !again {
+                        break;
+                    }
+                    retry_pause();
                 }
-                retry_pause();
             }
+        }
+        if !try_fallback {
+            break;
         }
     }
     Err(last)
@@ -112,10 +139,12 @@ enum AskError {
 }
 
 impl AskError {
-    /// A rejected key or a missing path fails the same way every time.
+    /// A rejected key, missing path, or in-band API error fails the same way
+    /// every time.
     fn retryable(&self) -> bool {
         match self {
-            Self::Transport(_) | Self::Body(_) | Self::Api(_) => true,
+            Self::Transport(_) | Self::Body(_) => true,
+            Self::Api(_) => false,
             Self::Http { status, .. } => !matches!(status.as_u16(), 401 | 403 | 404),
         }
     }
@@ -139,13 +168,21 @@ fn ask(
         .get(format!("{host}{path}"))
         .header("Accept", "application/json")
         .header("Content-Type", "application/json")
-        .header("Authorization", format!("Bearer {}", api_key.trim()))
+        .header(
+            "Authorization",
+            format!("Bearer {}", clean_header_token(api_key)),
+        )
         // The host is known to end a kept-alive connection without saying so,
         // which is what the retry above is for; not reusing one is the cheaper
         // half of the same fix.
         .header("Connection", "close")
         .send()
-        .map_err(|error| AskError::Transport(format!("MiniMax request failed: {error}")))?;
+        .map_err(|error| {
+            AskError::Transport(format!(
+                "MiniMax request failed: {}",
+                sanitize_message(&error.to_string())
+            ))
+        })?;
 
     let status = response.status();
     if !status.is_success() {
@@ -271,33 +308,52 @@ fn read_quota(body: &serde_json::Value, now: i64) -> Result<PackageQuota, String
         return Err("MiniMax API returned no usage windows.".to_owned());
     };
 
-    // The list holds every model; the account's own allowance is the general
-    // one, and the first entry is the fallback when there is no such entry.
+    // The list holds every model; prefer `general`, otherwise skip known
+    // non-coding media models rather than misreporting video quota as the plan.
+    let is_media_model = |entry: &&serde_json::Value| {
+        let name = entry
+            .get("model_name")
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        matches!(name.as_str(), "video" | "speech" | "music" | "image")
+    };
     let chosen = entries
         .iter()
         .find(|entry| entry.get("model_name").and_then(|name| name.as_str()) == Some("general"))
-        .or_else(|| entries.first())
-        .ok_or_else(|| "MiniMax API returned no usage windows.".to_owned())?;
+        .or_else(|| entries.iter().find(|entry| !is_media_model(entry)))
+        .ok_or_else(|| "MiniMax API returned no general coding quota entry.".to_owned())?;
 
     let remains: ApiRemains = serde_json::from_value(chosen.clone())
         .map_err(|error| format!("MiniMax JSON parse failed: {error}"))?;
 
     // The percentages are what is left, and the windows are what is used.
     let mut quota = PackageQuota::new();
-    quota.insert(
-        "5h".to_owned(),
-        crate::model::QuotaWindow::from_percent(
-            100.0 - remains.current_interval_remaining_percent,
-            epoch_to_reset_seconds(remains.end_time, now),
-        ),
-    );
-    quota.insert(
-        "weekly".to_owned(),
-        crate::model::QuotaWindow::from_percent(
-            100.0 - remains.current_weekly_remaining_percent,
-            epoch_to_reset_seconds(remains.weekly_end_time, now),
-        ),
-    );
+    if let Some(remaining) = remains.current_interval_remaining_percent {
+        quota.insert(
+            "5h".to_owned(),
+            crate::model::QuotaWindow::from_percent(
+                100.0 - remaining,
+                epoch_to_reset_seconds(remains.end_time, now),
+            ),
+        );
+    }
+    // `current_weekly_status == 3` means this plan has no weekly cap (its
+    // remaining percent stays stuck at 100); `2` means exhausted and stays.
+    if remains.current_weekly_status != Some(3) {
+        if let Some(remaining) = remains.current_weekly_remaining_percent {
+            quota.insert(
+                "weekly".to_owned(),
+                crate::model::QuotaWindow::from_percent(
+                    100.0 - remaining,
+                    epoch_to_reset_seconds(remains.weekly_end_time, now),
+                ),
+            );
+        }
+    }
+    if quota.is_empty() {
+        return Err("MiniMax API returned no usage windows.".to_owned());
+    }
     Ok(quota)
 }
 
@@ -372,6 +428,55 @@ mod tests {
             status: reqwest::StatusCode::NOT_FOUND,
             message: String::new(),
         }));
+        assert!(!retryable(AskError::Api("invalid key".to_owned())));
+    }
+
+    #[test]
+    fn skips_media_models_and_weekly_status_3() {
+        let only_media = serde_json::json!({
+            "model_remains": [
+                { "model_name": "video", "current_interval_remaining_percent": 50.0 }
+            ]
+        });
+        assert!(read_quota(&only_media, 0).is_err());
+
+        let no_weekly = serde_json::json!({
+            "model_remains": [{
+                "model_name": "general",
+                "current_interval_remaining_percent": 80.0,
+                "current_weekly_remaining_percent": 100.0,
+                "current_weekly_status": 3
+            }]
+        });
+        let quota = read_quota(&no_weekly, 0).expect("parses without weekly");
+        assert_eq!(quota.len(), 1);
+        assert_eq!(quota["5h"].usage_percent, 20.0);
+        assert!(!quota.contains_key("weekly"));
+
+        let exhausted_weekly = serde_json::json!({
+            "model_remains": [{
+                "model_name": "general",
+                "current_interval_remaining_percent": 80.0,
+                "current_weekly_remaining_percent": 0.0,
+                "current_weekly_status": 2
+            }]
+        });
+        let quota = read_quota(&exhausted_weekly, 0).expect("keeps exhausted weekly");
+        assert_eq!(quota["weekly"].usage_percent, 100.0);
+    }
+
+    #[test]
+    fn missing_weekly_percent_is_omitted_not_reported_as_full() {
+        let body = serde_json::json!({
+            "model_remains": [{
+                "model_name": "general",
+                "current_interval_remaining_percent": 60.0,
+                "current_weekly_status": 1
+            }]
+        });
+        let quota = read_quota(&body, 0).expect("parses");
+        assert_eq!(quota.len(), 1);
+        assert_eq!(quota["5h"].usage_percent, 40.0);
     }
 
     #[test]

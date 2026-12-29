@@ -5,6 +5,7 @@ pub mod command_code;
 pub mod deepseek;
 pub mod glm;
 pub mod kimi;
+pub mod mimo;
 pub mod minimax;
 pub mod opencode_go;
 pub mod openrouter;
@@ -336,7 +337,7 @@ fn redact_sk_tokens(text: &str) -> String {
     let mut index = 0usize;
 
     while index < text.len() {
-        if lower[index..].starts_with("sk-")
+        if (lower[index..].starts_with("sk-") || lower[index..].starts_with("tp-"))
             && (index == 0 || !is_identifier_byte(lower.as_bytes()[index - 1]))
         {
             let token_end = value_end(text, index);
@@ -434,6 +435,49 @@ pub fn urlencode(value: &str) -> String {
         .collect()
 }
 
+/// Parses a finite JSON number from either a number or a numeric string.
+pub(crate) fn json_f64(value: &serde_json::Value) -> Option<f64> {
+    match value {
+        serde_json::Value::Number(number) => number.as_f64().filter(|value| value.is_finite()),
+        serde_json::Value::String(text) => text
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite()),
+        _ => None,
+    }
+}
+
+/// Seconds until a reset timestamp, accepting RFC 3339 strings, UTC
+/// `YYYY-MM-DD HH:MM:SS` strings (MiMo), numeric strings, and second or
+/// millisecond epochs. Non-positive values and Go zero dates return `0`.
+pub(crate) fn parse_reset_seconds(value: &serde_json::Value, now: i64) -> i64 {
+    if let Some(epoch) = value.as_f64() {
+        if !epoch.is_finite() || epoch <= 0.0 {
+            return 0;
+        }
+        return epoch_to_reset_seconds(Some(epoch), now);
+    }
+    if let Some(raw) = value.as_str() {
+        let text = raw.trim();
+        if text.is_empty() || text.starts_with("0001-") {
+            return 0;
+        }
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(text) {
+            return (dt.timestamp() - now).max(0);
+        }
+        if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S") {
+            return (naive.and_utc().timestamp() - now).max(0);
+        }
+        if let Ok(epoch) = text.parse::<f64>() {
+            if epoch.is_finite() && epoch > 0.0 {
+                return epoch_to_reset_seconds(Some(epoch), now);
+            }
+        }
+    }
+    0
+}
+
 /// Seconds until an epoch, accepting both second and millisecond values: the
 /// platforms are not consistent about which they send.
 pub(crate) fn epoch_to_reset_seconds(epoch: Option<f64>, now: i64) -> i64 {
@@ -476,6 +520,10 @@ mod tests {
             "upstream rejected [REDACTED]"
         );
         assert_eq!(
+            sanitize_message("upstream rejected tp-abcdef123456"),
+            "upstream rejected [REDACTED]"
+        );
+        assert_eq!(
             sanitize_message("proxy http://user:pass@example.com:8080 failed"),
             "proxy http://[REDACTED]example.com:8080 failed"
         );
@@ -495,6 +543,51 @@ mod tests {
     fn percent_encodes_query_values() {
         assert_eq!(urlencode("org-1"), "org-1");
         assert_eq!(urlencode("a b&c"), "a%20b%26c");
+    }
+
+    #[test]
+    fn parses_finite_json_numbers() {
+        assert_eq!(json_f64(&serde_json::json!(12.5)), Some(12.5));
+        assert_eq!(json_f64(&serde_json::json!(" 42.25 ")), Some(42.25));
+        assert_eq!(json_f64(&serde_json::json!("NaN")), None);
+        assert_eq!(json_f64(&serde_json::json!("inf")), None);
+        assert_eq!(json_f64(&serde_json::json!(null)), None);
+        assert_eq!(json_f64(&serde_json::json!(true)), None);
+    }
+
+    #[test]
+    fn parses_reset_timestamps_across_formats() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z")
+            .unwrap()
+            .timestamp();
+
+        assert_eq!(
+            parse_reset_seconds(&serde_json::json!("2026-12-01T01:30:00Z"), now),
+            5400
+        );
+        assert_eq!(
+            parse_reset_seconds(&serde_json::json!("2026-12-01 02:00:00"), now),
+            7200
+        );
+        assert_eq!(
+            parse_reset_seconds(&serde_json::json!(now + 3600), now),
+            3600
+        );
+        assert_eq!(
+            parse_reset_seconds(&serde_json::json!((now + 3600) * 1000), now),
+            3600
+        );
+        assert_eq!(
+            parse_reset_seconds(&serde_json::json!((now + 1800).to_string()), now),
+            1800
+        );
+        assert_eq!(parse_reset_seconds(&serde_json::json!(0), now), 0);
+        assert_eq!(parse_reset_seconds(&serde_json::json!(-1), now), 0);
+        assert_eq!(
+            parse_reset_seconds(&serde_json::json!("0001-01-01T00:00:00Z"), now),
+            0
+        );
+        assert_eq!(parse_reset_seconds(&serde_json::json!("NaN"), now), 0);
     }
 
     #[test]

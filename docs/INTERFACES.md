@@ -98,7 +98,7 @@
 
 1. **只含已配置账户**（该账户有密钥，且 `show_in_widget` 为真），顺序按 `config.json` 里 `accounts` 的顺序；同一个 `key` 可以有多条（同一平台的多个 key），一个账户都没有就是空数组。
 2. **窗口名给键、不给成品文案**：`name_key` ∈ {`window_5h`, `window_weekly`, `window_monthly`,
-   `window_total`, `window_basic`, `window_on_demand`, `window_bonus`}，由客户端翻译（客户端与
+   `window_monthly_code`, `window_total`, `window_basic`, `window_on_demand`, `window_bonus`}，由客户端翻译（客户端与
    主程序共用同一张 i18n 表）。
 3. **不传凭据**：响应里没有任何 API Key、密文或密钥材料；客户端不需要提供任何凭据，**接口不做鉴权、
    没有令牌**（本机单用户工具，只绑回环）。任何想给这个接口加认证的方案都不必做。
@@ -299,7 +299,7 @@ secure_settings(key PRIMARY KEY, value BLOB, updated_at)
 ### 7.2 窗口键与 i18n 键 🔒
 
 窗口名到 i18n 键的映射由 `catalog::window_label_key` 给出：`5h` → `window_5h`、`weekly` →
-`window_weekly`、`monthly` → `window_monthly`；CodeArts 的积分桶是 `total` → `window_total`、
+`window_weekly`、`monthly` → `window_monthly`、`monthly_code` → `window_monthly_code`；CodeArts 的积分桶是 `total` → `window_total`、
 `basic` → `window_basic`、`on_demand` → `window_on_demand`、`bonus` → `window_bonus`。数据接口
 只传键，文案由客户端查表。
 
@@ -314,8 +314,8 @@ secure_settings(key PRIMARY KEY, value BLOB, updated_at)
 - 错误一律是**给人看的字符串**（`sanitize_message` 会去掉可能混进来的密钥等敏感片段）。
 - 额度百分比统一以 **`usage_percent` 为主**、`percent_remaining` 派生，两者都夹取到 `[0, 100]`；
   以金额计量的窗口（Command Code 月度）另存 `used` / `cap`。
-- 默认币种（`catalog::default_currency`）：`kimi_token_cn`、`stepfun_token_cn` → `CNY`；
-  `kimi_token_global`、`stepfun_token_global`、`openrouter` → `USD`；其余 → `CNY`。
+- 默认币种（`catalog::default_currency`）：`kimi_token_cn`、`stepfun_token_cn`、`glm_payg_cn`、`mimo` → `CNY`；
+  `kimi_token_global`、`stepfun_token_global`、`glm_payg_global`、`openrouter` → `USD`；其余 → `CNY`。
   实际余额以 API 返回的币种为准，这个只用于缺省展示与导出。
 
 ### 7.4 服务状态指示值 🔒

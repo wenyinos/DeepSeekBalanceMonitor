@@ -817,6 +817,8 @@ fn fetch_balance(platform: &str, key: &str, proxy: &str) -> Result<Balances, Str
             platforms::stepfun::fetch_balance(platform, key, proxy)
         }
         "openrouter" => platforms::openrouter::fetch_balance(platform, key, proxy),
+        "mimo" => platforms::mimo::fetch_balance(key, proxy),
+        "glm_payg_cn" | "glm_payg_global" => platforms::glm::fetch_balance(platform, key, proxy),
         other => Err(format!("No balance client for {other}.")),
     }
 }
@@ -1044,6 +1046,13 @@ fn fetch_package(platform: &str, key: &str, proxy: &str) -> Result<PackageQuota,
         "codearts" => platforms::codearts::fetch_quota(key, proxy),
         "command_code" => platforms::command_code::fetch_quota(key, proxy),
         "glm_coding_cn" | "glm_coding_global" => platforms::glm::fetch_quota(platform, key, proxy),
+        "mimo_token_plan" => platforms::mimo::fetch_quota(key, proxy),
+        "kimi_coding_cn" | "kimi_coding_global" => {
+            platforms::kimi::fetch_quota(platform, key, proxy)
+        }
+        "stepfun_plan_cn" | "stepfun_plan_global" => {
+            platforms::stepfun::fetch_quota(platform, key, proxy)
+        }
         "minimax_token_cn"
         | "minimax_token_global"
         | "minimax_coding_cn"

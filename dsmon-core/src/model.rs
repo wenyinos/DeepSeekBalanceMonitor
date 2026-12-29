@@ -183,7 +183,7 @@ pub type PackageQuota = std::collections::BTreeMap<String, QuotaWindow>;
 /// earlier build used for its day figures and its icon test. CodeArts reports
 /// one total credit pool instead, and that is its main window.
 pub fn main_window(quota: &PackageQuota) -> Option<&'static str> {
-    ["total", "monthly", "weekly", "5h"]
+    ["total", "monthly", "monthly_code", "weekly", "5h"]
         .into_iter()
         .find(|window| quota.contains_key(*window))
 }

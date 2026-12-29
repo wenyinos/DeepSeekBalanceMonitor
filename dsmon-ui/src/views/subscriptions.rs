@@ -56,23 +56,35 @@ impl State {
 
     /// Reloads every subscription account's primary-window readings.
     ///
-    /// Uses `PlatformMeta::primary_window` instead of hardcoding `"monthly"` so
-    /// plans like CodeArts (`"total"`) and MiniMax (`"weekly"`) display charts.
+    /// Prefers the catalog priority order (`total` -> `monthly` ->
+    /// `monthly_code` -> `weekly` -> `5h`) and falls back to the first window
+    /// that actually has logged points so plans without a weekly/monthly bucket
+    /// still display charts.
     pub fn reload(&mut self, accounts: &[dsmon_core::config::AccountConfig]) {
+        const PRIORITY: [&str; 5] = ["total", "monthly", "monthly_code", "weekly", "5h"];
         self.history = accounts
             .iter()
             .filter_map(|account| {
                 let meta =
                     catalog::find(&account.platform).filter(|meta| meta.mode == Mode::Package)?;
-                let window = meta.primary_window()?;
-                let points = storage::subscription_usage_history(
-                    &account.id,
-                    &account.platform,
-                    window,
-                    HISTORY_DAYS,
-                )
-                .unwrap_or_default();
-                Some((account.id.clone(), points))
+                let mut found = Vec::new();
+                for window in PRIORITY {
+                    if !meta.windows.contains(&window) {
+                        continue;
+                    }
+                    let points = storage::subscription_usage_history(
+                        &account.id,
+                        &account.platform,
+                        window,
+                        HISTORY_DAYS,
+                    )
+                    .unwrap_or_default();
+                    if !points.is_empty() {
+                        found = points;
+                        break;
+                    }
+                }
+                Some((account.id.clone(), found))
             })
             .collect();
     }
@@ -321,11 +333,17 @@ fn plan_card(
                     ui.spacing_mut().item_spacing.y = 3.0;
                     for name in meta.windows {
                         let usage = usage_of(quota, name);
-                        if meta.key == "codearts" && usage.is_none() {
+                        if usage.is_none() {
                             continue;
                         }
                         let mut detail = pace_line(view, palette, snapshot, &account.id, name);
-                        if meta.key == "codearts" {
+                        if matches!(
+                            meta.key,
+                            "codearts"
+                                | "mimo_token_plan"
+                                | "stepfun_plan_cn"
+                                | "stepfun_plan_global"
+                        ) {
                             if let Some(window) = quota.get(*name) {
                                 if let (Some(used), Some(cap)) = (window.used, window.cap) {
                                     let credits = format!(
@@ -540,11 +558,14 @@ fn embedded_chart_section(
             .get(account_id)
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let is_credits = meta.key == "codearts";
-        let uses_raw = !is_credits
-            && points
-                .last()
-                .is_some_and(|p| (p.cap - 100.0).abs() > 0.01 && p.cap > 0.0);
+        let uses_raw = points
+            .last()
+            .is_some_and(|p| (p.cap - 100.0).abs() > 0.01 && p.cap > 0.0);
+        let is_credits = uses_raw
+            && matches!(
+                meta.key,
+                "codearts" | "mimo_token_plan" | "stepfun_plan_cn" | "stepfun_plan_global"
+            );
         let unit = if is_credits {
             view.text("credits_unit")
         } else if uses_raw {
