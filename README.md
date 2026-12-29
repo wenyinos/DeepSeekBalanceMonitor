@@ -1,10 +1,18 @@
-# DeepSeek Balance Monitor 2.5.0
+# DeepSeek Balance Monitor 2.5.1
 
 A desktop application for Windows and Linux that keeps an eye on your DeepSeek account — and on
 the other providers it knows — from the system tray. One Rust application, one user interface,
 both platforms.
 
 [中文版](README_zh.md)
+
+**2.5.1** audits and fixes quota/balance detection across all providers against `cc-switch`, and
+expands support to **23 entries across 10 families**: adds **Xiaomi MiMo** (pay-as-you-go and Token
+Plan with `tp-` redaction), **Kimi For Coding** (with independent `monthly_code` bucket), **StepFun
+Step Plan**, and **GLM Balance**; fixes GLM `unit`-based window detection, MiniMax weekly-status
+and media-model filtering, Command Code's 4-step `/alpha` flow, OpenCode Go's `/inference/go/v1/usage`
+fallback and `0%` placeholder resets, and DeepSeek empty-wallet filtering; adds OpenRouter
+`/api/v1/key` fallback on `403`; and enforces bounded 1 MiB reads and token redaction uniformly.
 
 **2.5.0** redesigns the main window for higher density and clearer onboarding: navigation and
 buttons now use crisp painted vector icons instead of missing-glyph characters; Settings moves to
@@ -13,6 +21,9 @@ Balance and Subscriptions remove spare whitespace; and each subscription uses a 
 combining quota bars with a billing-cycle bar chart, manual per-account monthly reset day (1–31),
 and fixed CodeArts / MiniMax chart queries via `primary_window()`.
 
+<details>
+<summary>Earlier versions (2.4.7 – 2.4.1)</summary>
+
 **2.4.7** fixes desktop widget overflow and overlap under locked widths: cards and the panel frame
 account for `inner_margin` plus stroke width, package windows use fixed-column rows with short
 labels, the activity card wraps account tabs by measured pixel width above a two-column stats,
@@ -20,9 +31,6 @@ legend and 7×5 heat map layout, platform group fold arrows are drawn as vectors
 workflows now write the same complete release notes. It also tightens credential feedback: a new
 account whose key already belongs to another account is refused next to the AK/SK fields, and
 settings notices appear in the card that produced them.
-
-<details>
-<summary>Earlier versions (2.4.6 – 2.4.1)</summary>
 
 **2.4.6** completes the follow-up engineering pass: network polling is capped at four parallel
 fetches, snapshots carry a revision that wakes the interface and gates tray/alert work, the large
@@ -58,8 +66,8 @@ virtual machines).
 - **The reading is always in sight.** The tray icon carries the balance and turns colour with
   the state of the account; the tooltip spells out the figure. A click raises a summary: the
   balance, the burn rate, the service state, and how long ago the reading was taken.
-- **Every provider in one window.** Fifteen entries across nine families, in two kinds:
-  accounts with a balance, and plans with quota windows.
+- **Every provider in one window.** Twenty-three entries across ten families, in two kinds:
+  accounts with a balance, and plans with quota windows or credit buckets.
 - **Every account on one page.** The overview adds balances up per currency and puts the accounts
   closest to their line first; a card opens the platform page with that account selected.
 - **Alerts that know which account.** Each account has its own line, monthly cap and mute; quiet
@@ -100,11 +108,16 @@ virtual machines).
 | DeepSeek | `deepseek` | balance, service status, burn rate |
 | OpenCode Go | `opencode_go` | 5h / weekly / monthly quota |
 | Command Code | `command_code` | 5h / weekly / monthly quota |
-| Kimi | `kimi_token_cn`, `kimi_token_global` | balance |
-| StepFun | `stepfun_token_cn`, `stepfun_token_global` | balance |
-| OpenRouter | `openrouter` | balance |
-| MiniMax | `minimax_token_cn/global`, `minimax_coding_cn/global` | 5h / weekly quota |
+| Huawei CodeArts | `codearts` | total / basic / on-demand / bonus credit buckets |
 | GLM Coding | `glm_coding_cn`, `glm_coding_global` | 5h / weekly / monthly quota |
+| GLM Balance | `glm_payg_cn`, `glm_payg_global` | balance |
+| Kimi | `kimi_token_cn`, `kimi_token_global` | balance |
+| Kimi For Coding | `kimi_coding_cn`, `kimi_coding_global` | 5h / weekly / monthly / monthly-code quota |
+| MiniMax | `minimax_token_cn/global`, `minimax_coding_cn/global` | 5h / weekly quota |
+| StepFun | `stepfun_token_cn`, `stepfun_token_global` | balance |
+| StepFun Step Plan | `stepfun_plan_cn`, `stepfun_plan_global` | 5h / weekly quota or credit pool |
+| OpenRouter | `openrouter` | balance (management key or capped inference key) |
+| Xiaomi MiMo | `mimo`, `mimo_token_plan` | balance / Token Plan credit pool |
 
 Each provider can hold several accounts, each with its own key field on the settings page. Only
 the accounts that hold a key appear in the sidebar and on the subscription page.
@@ -172,7 +185,7 @@ Toolchain: stable. The Linux packages are built in a Debian 12 container so the 
 glibc 2.36 floor:
 
 ```bash
-packaging/build-packages.sh 2.5.0 arm64 target/release/dsmon2 dist
+packaging/build-packages.sh 2.5.1 arm64 target/release/dsmon2 dist
 ```
 
 See [CHANGELOG.md](docs/CHANGELOG.md) for what changed in this version.

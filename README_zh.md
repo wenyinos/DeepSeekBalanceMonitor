@@ -1,23 +1,29 @@
-# DeepSeek 余额监控 2.5.0
+# DeepSeek 余额监控 2.5.1
 
 Windows 与 Linux 桌面应用：常驻系统托盘，替您盯着 DeepSeek 账户，以及其他它认识的平台。
 一个纯 Rust 应用、一份界面代码，两个平台共用。
 
 [English](README.md)
 
+**2.5.1** 按 `cc-switch` 全面核查并修复全平台额度与余额检测，同时将支持扩展至 **10 个家族、23 个条目**：
+新增 **Xiaomi MiMo**（按量余额与 Token Plan，`tp-` 脱敏）、**Kimi For Coding**（含独立 `monthly_code`
+窗口）、**StepFun Step Plan** 与 **GLM 按量余额**；修复 GLM `unit` 窗口识别、MiniMax 无周限额假桶与
+媒体模型过滤、Command Code 4 步 `/alpha` 实测接口、OpenCode Go `/inference/go/v1/usage` 回退与 0%
+占位倒计时、DeepSeek 多币种空钱包过滤；OpenRouter 403 自动回退 `/api/v1/key`；全平台统一 1 MiB 限流读取与脱敏。
+
 **2.5.0** 整体优化主窗口布局与配置体验：导航与按钮改用代码绘制的矢量小图标，避免字符缺字出方框；
 设置页改为 3 个分段标签并提供 3 步配置引导与官方控制台直达外链；总览、余额与订阅页减少冗余空白；
 订阅页将额度条与按套餐周期柱状图合并为单张紧凑卡片，开放每个订阅独立设置月度到期日（1–31），并修复
 CodeArts / MiniMax 统计图无数据的问题（改按 `primary_window()` 查询主窗口）。
+
+<details>
+<summary>更早版本（2.4.7 – 2.4.1）</summary>
 
 **2.4.7** 修复桌面小工具在锁定宽度下的右侧裁切与热力图重叠：面板与卡片按扣除内边距与描边后的
 真实可用宽度锁宽并预留滚动条通道；套餐窗口改为定宽分列单行自绘与紧凑短标签；活动卡改为全宽标题 +
 显式像素折行标签 + 下方左统计与 5 格图例 / 右 7×5 热力图；平台折叠按钮改为矢量三角，并统一
 Windows 与 Linux 的发版说明。同时收紧凭据反馈：新账号的密钥与已有账号重复时，直接在 AK/SK
 输入框下拒绝并提示；设置页的提示改为显示在产生它的卡片内。
-
-<details>
-<summary>更早版本（2.4.6 – 2.4.1）</summary>
 
 **2.4.6** 完成后续工程收尾：网络轮询最多 4 路并行，快照带 `revision` 用于唤醒界面并门控托盘/
 告警；`storage`、`widget`、`app`、`notify` 大文件按职责拆分；CI 恢复 fmt + clippy 零警告门禁。
@@ -46,7 +52,7 @@ Windows 上走 D3D12，每个进程常驻约 300 MB 工作集。OpenGL 不可用
 
 - **读数始终在手边。** 托盘图标上就是余额，颜色随账户状态变化，悬停显示准确数字；单击弹出
   汇总——余额、忙时消耗速率、服务状态、上次查询距今多久。
-- **多个平台一处看完。** 9 个平台家族、15 个条目，分两类：有余额的账户、有额度窗口的套餐。
+- **多个平台一处看完。** 10 个平台家族、23 个条目，分两类：有余额的账户、有额度窗口/积分桶的套餐。
 - **所有账户一页看完。** 总览页按币种合计、把最接近告警线的账户排在前面；点卡片直接打开对应
   平台页并选中该账户。
 - **告警知道是哪个账户。** 每个账户可以有自己的告警线、月预算和静音；免打扰时段只推迟通知，
@@ -77,11 +83,16 @@ Windows 上走 D3D12，每个进程常驻约 300 MB 工作集。OpenGL 不可用
 | DeepSeek | `deepseek` | 余额、服务状态、忙时消耗速率 |
 | OpenCode Go | `opencode_go` | 5h / 每周 / 每月额度 |
 | Command Code | `command_code` | 5h / 每周 / 每月额度 |
-| Kimi | `kimi_token_cn`、`kimi_token_global` | 余额 |
-| StepFun | `stepfun_token_cn`、`stepfun_token_global` | 余额 |
-| OpenRouter | `openrouter` | 余额 |
-| MiniMax | `minimax_token_cn/global`、`minimax_coding_cn/global` | 5h / 每周额度 |
+| Huawei CodeArts | `codearts` | 总计 / 基础 / 按需 / 赠送积分桶 |
 | GLM Coding | `glm_coding_cn`、`glm_coding_global` | 5h / 每周 / 每月额度 |
+| GLM Balance | `glm_payg_cn`、`glm_payg_global` | 余额 |
+| Kimi | `kimi_token_cn`、`kimi_token_global` | 余额 |
+| Kimi For Coding | `kimi_coding_cn`、`kimi_coding_global` | 5h / 每周 / 每月 / 月编程额度 |
+| MiniMax | `minimax_token_cn/global`、`minimax_coding_cn/global` | 5h / 每周额度 |
+| StepFun | `stepfun_token_cn`、`stepfun_token_global` | 余额 |
+| StepFun Step Plan | `stepfun_plan_cn`、`stepfun_plan_global` | 5h / 每周额度或总积分桶 |
+| OpenRouter | `openrouter` | 余额（Management Key 或有限额推理 Key） |
+| Xiaomi MiMo | `mimo`、`mimo_token_plan` | 余额 / Token Plan 总积分桶 |
 
 每个平台可以挂多个账户，每个账户在设置页有自己的密钥输入框；只有填了密钥的账户才会出现在
 侧边栏与订阅页。
@@ -142,7 +153,7 @@ cargo run -p dsmon-ui --example widget_preview          # 开发时直接开小�
 工具链为 stable。Linux 包在 Debian 12 容器里构建，以保持 glibc 2.36 基线：
 
 ```bash
-packaging/build-packages.sh 2.5.0 arm64 target/release/dsmon2 dist
+packaging/build-packages.sh 2.5.1 arm64 target/release/dsmon2 dist
 ```
 
 本版本的变化见 [CHANGELOG_zh.md](docs/CHANGELOG_zh.md)。

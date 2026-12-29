@@ -2,6 +2,57 @@
 
 所有值得记录的变更均记录于此。
 
+## Rust v2.5.1 (2026-12-29)
+
+### 新增
+
+- **Xiaomi MiMo**：新增按量余额（`mimo`，`sk-` Key，口径 `total_available - frozen_balance`）与
+  Token Plan（`mimo_token_plan`，`tp-` Key，解析 `quota` 积分池与 UTC `period.end_at`），同步支持
+  `tp-` 前缀令牌脱敏，区分 `401`（Key 类型不匹配）与 `403`（地区/风控）提示。
+- **Kimi For Coding**：新增 `kimi_coding_cn` / `kimi_coding_global`（`api.kimi.com` /
+  `api.kimi.ai` `/coding/v1/usages`），旧计数窗口优先并用 `usages.*_ratio` 补齐 `monthly` 与独立
+  `monthly_code`（月编程）窗口。
+- **StepFun Step Plan**：新增 `stepfun_plan_cn` / `stepfun_plan_global`
+  （`api.stepfun.com` / `api.stepfun.ai` `/step_plan/v1/usage`），同时兼容 `coding`（`5h`/`weekly`）
+  与 `token`（`credit_buckets`）双形态。
+- **GLM 按量余额**：新增 `glm_payg_cn` / `glm_payg_global`
+  （`open.bigmodel.cn` / `api.z.ai` `/api/biz/account/query-customer-account-report`），优先取
+  `availableBalance`，缺失回退 `balance`。
+- **平台目录与双语文案**：平台扩展至 **10 个家族、23 个条目**；主界面与桌面小工具同步新增
+  `window_monthly_code` / `widget_win_monthly_code`（月编程 / 编程），`main_window` 与
+  `primary_window` 优先级更新为 `total → monthly → monthly_code → weekly → 5h`。
+
+### 修复
+
+- **智谱 GLM Coding**：改按 `unit` 字段（`3=5h` / `6=weekly`）识别窗口，缺 `unit` 时优先将无
+  `nextResetTime` 项归入 `5h` 再按时间升序兜底，解决周期末或乱序标反问题；大小写不敏感匹配
+  `TOKENS_LIMIT` / `CREDIT_LIMIT` / `TIME_LIMIT`；默认发裸 Key + `Accept-Language: en-US,en`，
+  仅 `401` 时回退 `Bearer` 重试一次；放宽缺 `code` 校验并提示无 Coding Plan 账户改用余额条目。
+- **MiniMax**：`current_weekly_status == 3`（无周限额）跳过假周桶、`status == 2` 保留 100% 已用；
+  百分比字段改为可选，避免字段缺失误算成 100% 已用；无 `general` 桶时跳过
+  `video`/`speech`/`music`/`image` 媒体模型；Coding Plan 首选官方 `api.` 域名（`www.` 兜底）；
+  `AskError::Api` 业务错误不再无效重试。
+- **Command Code**：升级为 `/alpha/{whoami,billing/credits,billing/subscriptions,usage/summary}`
+  4 步查询，移除硬编码 6 档价格表；月度总池纳入 `totalCost + monthlyCredits + purchasedCredits +
+  freeCredits` 并使用真实 `currentPeriodEnd` 重置倒计时；兼容顶层与嵌套 `windowLimits` 及
+  ISO 8601 / 数字 `resetAt`；订阅到期且零余额时标记为 100% 已用。
+- **OpenCode Go**：保留首选 Console 微美分精确接口；公开回退切换至现行
+  `/inference/go/v1/usage`（404 回退 `/zen/go/v1/usage`）并逐窗口防御式解析、区分 `401`/`403`；
+  滚动窗口 `0%` 用量丢弃上游占位 `resetsAt`。
+- **DeepSeek**：多币种账户存在正余额时过滤 `0` 余额空钱包，防止纯 USD 账号被 `CNY=0` 抢占托盘
+  或误触发低余额告警；`parse_amount` 过滤 `NaN`/`inf`；`clean_api_key` 同步滤除控制字符。
+- **订阅卡片与统计图**：对所有套餐统一隐藏上游未返回的窗口（不再仅限 CodeArts）；
+  `State::reload` 按优先级自动回退到首个有历史记录的窗口，修复无周桶 MiniMax 及双形态
+  StepFun/Kimi 图表空白；剩余积分与单位判定同步覆盖 `mimo_token_plan` 与 `stepfun_plan_*`。
+
+### 变更
+
+- **OpenRouter**：`/api/v1/credits` 遇 `403` 自动回退 `GET /api/v1/key`，支持有限额普通推理
+  Key 读取剩余额度（无限额 Key 给出清晰提示）；`401` 直接报错。
+- **HTTP 客户端安全加固**：全部 10 个家族统一使用 `clean_header_token`、1 MiB
+  `read_limited_text` 响应体上限与 `sanitize_message` 脱敏，新增统一 `json_f64` 与
+  `parse_reset_seconds` 解析工具。
+
 ## Rust v2.5.0 (2026-12-29)
 
 ### 新增

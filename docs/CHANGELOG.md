@@ -2,6 +2,64 @@
 
 All notable changes to DeepSeek Balance Monitor are documented here.
 
+## Rust v2.5.1 (2026-12-29)
+
+### Added
+
+- **Xiaomi MiMo**: added pay-as-you-go balance (`mimo`, `sk-` key, `total_available -
+  frozen_balance`) and Token Plan (`mimo_token_plan`, `tp-` key, `quota` credit pool with UTC
+  `period.end_at`), `tp-` secret redaction, and clear `401` (key type mismatch) / `403`
+  (region/risk control) messages.
+- **Kimi For Coding**: added `kimi_coding_cn` / `kimi_coding_global` (`api.kimi.com` /
+  `api.kimi.ai` `/coding/v1/usages`), keeping legacy counter windows ahead of newer
+  `usages.*_ratio` entries including the separate `monthly_code` window.
+- **StepFun Step Plan**: added `stepfun_plan_cn` / `stepfun_plan_global`
+  (`api.stepfun.com` / `api.stepfun.ai` `/step_plan/v1/usage`), supporting both `coding`
+  (`5h`/`weekly`) and `token` (`credit_buckets`) plan families.
+- **GLM Balance**: added `glm_payg_cn` / `glm_payg_global`
+  (`open.bigmodel.cn` / `api.z.ai` `/api/biz/account/query-customer-account-report`), preferring
+  `availableBalance` and falling back to `balance`.
+- **Catalog & i18n**: expanded the catalog to **23 entries across 10 families**; added
+  `window_monthly_code` / `widget_win_monthly_code` across main UI and desktop widget and updated
+  `main_window` / `primary_window` priority to `total → monthly → monthly_code → weekly → 5h`.
+
+### Fixed
+
+- **GLM Coding**: classifies `TOKENS_LIMIT` / `CREDIT_LIMIT` windows by `unit` (`3=5h`,
+  `6=weekly`), falling back to missing-`nextResetTime` first then ascending reset time when `unit`
+  is absent; matches limit types case-insensitively; sends the bare key with
+  `Accept-Language: en-US,en` and retries once with `Bearer` on `401`; accepts missing `code` when
+  `success` is `true` and detects accounts without a Coding Plan.
+- **MiniMax**: skips the fake weekly bucket when `current_weekly_status == 3` and keeps exhausted
+  weekly quotas when `status == 2`; treats percentages as optional so missing fields never turn
+  into `100%` used; filters `video`/`speech`/`music`/`image` media models when `general` is
+  absent; prefers the official `api.` hosts for Coding Plan (`www.` fallback); stops retrying
+  in-band `AskError::Api` errors.
+- **Command Code**: upgraded to the 4-step `/alpha/{whoami,billing/credits,billing/subscriptions,
+  usage/summary}` flow and dropped the hardcoded 6-tier table; computes the monthly pool from
+  `totalCost + monthlyCredits + purchasedCredits + freeCredits` with real `currentPeriodEnd`
+  countdowns; accepts top-level or nested `windowLimits` and ISO 8601 or numeric `resetAt`; marks
+  expired zero-credit accounts as `100%` used.
+- **OpenCode Go**: keeps the exact Console micro-cents endpoint first; switches the public fallback
+  to `/inference/go/v1/usage` (404 fallback to `/zen/go/v1/usage`) with per-window defensive
+  parsing and distinct `401`/`403` messages; drops placeholder `resetsAt` values on `0%` rolling
+  windows.
+- **DeepSeek**: filters zero-balance wallets when another currency is funded so USD-only accounts
+  are not hijacked by a `CNY=0` wallet; rejects `NaN`/`inf` amounts and strips control bytes in
+  `clean_api_key`.
+- **Subscription cards & charts**: omits missing windows uniformly across all plans (not only
+  CodeArts); `State::reload` falls back to the first priority window that has logged points so
+  weekly-less MiniMax and dual-mode StepFun/Kimi plans still render charts; extends credit details
+  and unit formatting to `mimo_token_plan` and `stepfun_plan_*`.
+
+### Changed
+
+- **OpenRouter**: falls back to `GET /api/v1/key` when `/api/v1/credits` returns `403`, allowing
+  capped inference keys to report remaining balance (with a clear hint for uncapped keys); `401`
+  fails immediately.
+- **HTTP hardening**: all 10 families now use `clean_header_token`, bounded 1 MiB
+  `read_limited_text`, `sanitize_message`, and shared `json_f64` / `parse_reset_seconds` helpers.
+
 ## Rust v2.5.0 (2026-12-29)
 
 ### Added
