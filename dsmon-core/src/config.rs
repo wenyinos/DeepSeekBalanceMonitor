@@ -196,6 +196,10 @@ pub struct AppConfig {
     /// that was tidied once stays tidied.
     #[serde(default)]
     pub widget_collapsed_platforms: Vec<String>,
+    /// Custom top-to-bottom account id order for the desktop widget.
+    /// Unlisted accounts follow their order in `accounts`.
+    #[serde(default)]
+    pub widget_order: Vec<String>,
 
     /// Suppress non-critical notifications during these hours. The window
     /// wraps midnight when `start > end`.
@@ -260,6 +264,7 @@ impl Default for AppConfig {
             widget_auto_start: true,
             widget_pos: None,
             widget_collapsed_platforms: Vec::new(),
+            widget_order: Vec::new(),
             quiet_hours_enabled: false,
             quiet_hours_start: default_quiet_start(),
             quiet_hours_end: default_quiet_end(),
@@ -422,7 +427,7 @@ impl AppConfig {
     /// `update_check_enabled`, `retention_days`, `export_path`, `http_proxy`,
     /// `proxy_enabled`, `theme`, `icon_colors`, `icon_stroke`,
     /// `quiet_hours_enabled`, `quiet_hours_start`, `quiet_hours_end`,
-    /// `billing_day_command_code`, `window_size`, `window_pos`,
+    /// `billing_day_command_code`, `widget_order`, `window_size`, `window_pos`,
     /// `tray_hint_shown`.
     ///
     /// Widget-owned runtime state (kept from disk by an application save):
@@ -461,6 +466,7 @@ impl AppConfig {
         self.widget_opacity = source.widget_opacity;
         self.widget_show_trend = source.widget_show_trend;
         self.widget_auto_start = source.widget_auto_start;
+        self.widget_order = source.widget_order.clone();
         self.quiet_hours_enabled = source.quiet_hours_enabled;
         self.quiet_hours_start = source.quiet_hours_start;
         self.quiet_hours_end = source.quiet_hours_end;
@@ -580,6 +586,15 @@ impl AppConfig {
                 account.monthly_budget = 0.0;
             }
         }
+
+        let valid_ids: std::collections::BTreeSet<&str> = self
+            .accounts
+            .iter()
+            .map(|account| account.id.as_str())
+            .collect();
+        let mut seen = std::collections::BTreeSet::new();
+        self.widget_order
+            .retain(|id| valid_ids.contains(id.as_str()) && seen.insert(id.clone()));
     }
 }
 
@@ -775,5 +790,57 @@ mod tests {
 
         // The config directory is shared by every test in this process, so it
         // is never removed here (a concurrent test may be using it).
+    }
+
+    #[test]
+    fn widget_order_is_normalized_and_owned_by_the_application() {
+        let mut config = AppConfig {
+            accounts: vec![
+                AccountConfig {
+                    id: "a".to_owned(),
+                    platform: "deepseek".to_owned(),
+                    name: "A".to_owned(),
+                    billing_day: None,
+                    show_in_widget: true,
+                    alert_enabled: true,
+                    alert_threshold: 0.0,
+                    monthly_budget: 0.0,
+                },
+                AccountConfig {
+                    id: "b".to_owned(),
+                    platform: "opencode_go".to_owned(),
+                    name: "B".to_owned(),
+                    billing_day: None,
+                    show_in_widget: false,
+                    alert_enabled: true,
+                    alert_threshold: 0.0,
+                    monthly_budget: 0.0,
+                },
+            ],
+            widget_order: vec![
+                "b".to_owned(),
+                "gone".to_owned(),
+                "a".to_owned(),
+                "b".to_owned(),
+            ],
+            ..AppConfig::default()
+        };
+        config.normalize();
+        assert_eq!(config.widget_order, vec!["b".to_owned(), "a".to_owned()]);
+
+        let mut disk = config.clone();
+        let widget_copy = AppConfig {
+            widget_order: vec!["a".to_owned()],
+            ..config.clone()
+        };
+        disk.overlay_widget_from(&widget_copy);
+        assert_eq!(disk.widget_order, vec!["b".to_owned(), "a".to_owned()]);
+
+        let app_copy = AppConfig {
+            widget_order: vec!["a".to_owned(), "b".to_owned()],
+            ..config
+        };
+        disk.overlay_application_from(&app_copy);
+        assert_eq!(disk.widget_order, vec!["a".to_owned(), "b".to_owned()]);
     }
 }

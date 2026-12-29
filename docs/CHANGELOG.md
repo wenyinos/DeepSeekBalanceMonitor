@@ -19,6 +19,10 @@ All notable changes to DeepSeek Balance Monitor are documented here.
 - **GLM Balance**: added `glm_payg_cn` / `glm_payg_global`
   (`open.bigmodel.cn` / `api.z.ai` `/api/biz/account/query-customer-account-report`), preferring
   `availableBalance` and falling back to `balance`.
+- **Desktop widget card reordering**: added a compact "Desktop widget card order" card under
+  Settings → Accounts & Keys supporting drag-and-drop handles and up/down arrow buttons to mix
+  balance and subscription cards in any order; persisted via the application-owned `widget_order`
+  config field, and updated the widget to group only adjacent same-platform accounts.
 - **Catalog & i18n**: expanded the catalog to **23 entries across 10 families**; added
   `window_monthly_code` / `widget_win_monthly_code` across main UI and desktop widget and updated
   `main_window` / `primary_window` priority to `total → monthly → monthly_code → weekly → 5h`.
@@ -50,7 +54,9 @@ All notable changes to DeepSeek Balance Monitor are documented here.
 - **Subscription cards & charts**: omits missing windows uniformly across all plans (not only
   CodeArts); `State::reload` falls back to the first priority window that has logged points so
   weekly-less MiniMax and dual-mode StepFun/Kimi plans still render charts; extends credit details
-  and unit formatting to `mimo_token_plan` and `stepfun_plan_*`.
+  and unit formatting to `mimo_token_plan` and `stepfun_plan_*`; keeps an odd trailing card in the
+  left half-column instead of spanning full width; and sizes countdown columns from measured pixel
+  width so long values like `13d 23h 30m` are never clipped on the left.
 
 ### Changed
 

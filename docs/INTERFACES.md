@@ -151,6 +151,7 @@
 | `widget_enabled` | 布尔 | false | — | **主程序启动时是否拉起小工具**（不控制端口）；托盘的「显示/隐藏桌面小工具」就是改它。小工具**读到 true→false 会自己退出**，所以取消显示不必去杀进程 |
 | `widget_auto_start` | 布尔 | true | — | 小工具是否随会话启动；与小工具的 `deepseek-balance-monitor-widget.desktop` 条目对账，独立于 `auto_start` |
 | `widget_collapsed_platforms` | 数组 | `[]` | 平台 key 列表 | 小工具里折叠起来的平台分组 |
+| `widget_order` | 数组 | `[]` | 账户 id 列表 | 主程序自有的桌面小工具卡片顺序；未列入的新账户按 `accounts` 原顺序追加在末尾 |
 | `quiet_hours_enabled` | 布尔 | false | — | 是否启用免打扰时段 |
 | `quiet_hours_start` / `quiet_hours_end` | 整数 | 23 / 8 | 0–23 | 免打扰时段；`start > end` 表示跨午夜 |
 | `widget_size` | 字符串 | `standard` | `compact` / `standard` | 小工具尺寸预设 |

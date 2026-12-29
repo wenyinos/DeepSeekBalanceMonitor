@@ -97,6 +97,8 @@ pub struct State {
     pub configured: std::collections::BTreeSet<String>,
     /// Accounts that already have a key stored.
     pub stored: std::collections::BTreeSet<String>,
+    /// Account id currently being dragged in the widget card order list.
+    pub dragging_widget_id: Option<String>,
 }
 
 impl State {
@@ -127,6 +129,7 @@ impl State {
             pending_clear_save: false,
             configured,
             stored,
+            dragging_widget_id: None,
         }
     }
 
@@ -181,6 +184,9 @@ pub fn show(
                 guide_card(ui, view, state);
             }
             credentials_card(ui, view, state, &mut action, snapshot);
+            if !state.draft.accounts.is_empty() {
+                widget_order_card(ui, view, state);
+            }
         }
         Tab::General => {
             ui.columns(2, |columns| {
@@ -517,6 +523,239 @@ fn credentials_card(
             ui.add_space(8.0);
         }
     });
+}
+
+/// Reorders desktop widget cards across pay-as-you-go and package accounts via
+/// drag-and-drop handles or up/down micro-adjustment buttons.
+fn widget_order_card(ui: &mut egui::Ui, view: &View<'_>, state: &mut State) {
+    let palette = view.palette;
+    let items: Vec<(String, String, &'static str, Mode)> =
+        dsmon_core::accounts::widget_accounts(&state.draft)
+            .into_iter()
+            .filter_map(|account| {
+                let meta = dsmon_core::catalog::find(&account.platform)?;
+                Some((
+                    account.id.clone(),
+                    account.label(),
+                    meta.display_name,
+                    meta.mode,
+                ))
+            })
+            .collect();
+    let mut visible_ids: Vec<String> = items.iter().map(|(id, _, _, _)| id.clone()).collect();
+
+    card(ui, palette, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(view.text("widget_order_title"))
+                    .color(palette.text_primary)
+                    .size(14.0)
+                    .strong(),
+            );
+            ui.label(
+                RichText::new(view.text("widget_order_hint"))
+                    .color(palette.text_secondary)
+                    .size(11.5),
+            );
+        });
+        ui.add_space(6.0);
+
+        if items.is_empty() {
+            ui.label(
+                RichText::new(view.text("widget_order_empty"))
+                    .color(palette.text_secondary)
+                    .size(12.0),
+            );
+            return;
+        }
+
+        let count = items.len();
+        let mut row_centers = Vec::with_capacity(count);
+        let mut move_swap: Option<(usize, usize)> = None;
+
+        for (index, (id, label, platform_name, mode)) in items.iter().enumerate() {
+            let is_dragging = state.dragging_widget_id.as_deref() == Some(id.as_str());
+            let fill = if is_dragging {
+                palette.accent.gamma_multiply(0.14)
+            } else {
+                palette.bg_app
+            };
+            let stroke = if is_dragging {
+                Stroke::new(1.0, palette.accent)
+            } else {
+                Stroke::NONE
+            };
+
+            let frame_resp = egui::Frame::NONE
+                .fill(fill)
+                .stroke(stroke)
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let controls_w = 50.0_f32;
+                        let left_w = (ui.available_width() - controls_w).max(120.0);
+                        let (left_rect, drag_resp) =
+                            ui.allocate_exact_size(egui::vec2(left_w, 24.0), egui::Sense::drag());
+
+                        let cy = left_rect.center().y;
+                        let grip_color = if is_dragging || drag_resp.hovered() {
+                            palette.accent
+                        } else {
+                            palette.text_secondary
+                        };
+                        icons::paint(
+                            ui.painter(),
+                            Icon::Grip,
+                            egui::pos2(left_rect.left() + 10.0, cy),
+                            13.0,
+                            grip_color,
+                        );
+
+                        let idx_text = format!("{}.", index + 1);
+                        ui.painter().text(
+                            egui::pos2(left_rect.left() + 26.0, cy),
+                            egui::Align2::LEFT_CENTER,
+                            idx_text,
+                            egui::FontId::proportional(11.5),
+                            palette.text_secondary,
+                        );
+
+                        let mode_label = match mode {
+                            Mode::Payg => view.text("mode_payg_badge"),
+                            Mode::Package => view.text("mode_package_badge"),
+                        };
+                        let meta_text = format!("{platform_name} · {mode_label}");
+                        let meta_font = egui::FontId::proportional(11.0);
+                        let meta_w = ui
+                            .painter()
+                            .layout_no_wrap(
+                                meta_text.clone(),
+                                meta_font.clone(),
+                                palette.text_secondary,
+                            )
+                            .size()
+                            .x;
+                        let meta_right = left_rect.right() - 6.0;
+                        let name_left = left_rect.left() + 44.0;
+                        let name_right = (meta_right - meta_w - 10.0).max(name_left + 40.0);
+                        let name_rect = egui::Rect::from_min_max(
+                            egui::pos2(name_left, left_rect.top()),
+                            egui::pos2(name_right, left_rect.bottom()),
+                        );
+                        ui.painter().with_clip_rect(name_rect).text(
+                            egui::pos2(name_left, cy),
+                            egui::Align2::LEFT_CENTER,
+                            label,
+                            egui::FontId::proportional(12.5),
+                            palette.text_primary,
+                        );
+                        if meta_right - meta_w >= name_left + 40.0 {
+                            ui.painter().text(
+                                egui::pos2(meta_right, cy),
+                                egui::Align2::RIGHT_CENTER,
+                                meta_text,
+                                meta_font,
+                                palette.text_secondary,
+                            );
+                        }
+
+                        if drag_resp.drag_started() {
+                            state.dragging_widget_id = Some(id.clone());
+                        }
+                        if drag_resp.dragged() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                        } else if drag_resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                        }
+                        drag_resp.on_hover_text(view.text("drag_reorder_tip"));
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            if icons::mini_icon_button(
+                                ui,
+                                palette,
+                                Icon::ArrowDown,
+                                view.text("move_down_tip"),
+                                index + 1 < count,
+                            )
+                            .clicked()
+                                && index + 1 < count
+                            {
+                                move_swap = Some((index, index + 1));
+                            }
+                            if icons::mini_icon_button(
+                                ui,
+                                palette,
+                                Icon::ArrowUp,
+                                view.text("move_up_tip"),
+                                index > 0,
+                            )
+                            .clicked()
+                                && index > 0
+                            {
+                                move_swap = Some((index - 1, index));
+                            }
+                        });
+                    });
+                });
+            row_centers.push(frame_resp.response.rect.center().y);
+            ui.add_space(4.0);
+        }
+
+        if let Some((a, b)) = move_swap {
+            visible_ids.swap(a, b);
+            apply_widget_order(&mut state.draft, &visible_ids);
+        }
+
+        if let Some(drag_id) = state.dragging_widget_id.clone() {
+            let primary_down = ui.input(|input| input.pointer.primary_down());
+            if !primary_down {
+                state.dragging_widget_id = None;
+            } else {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                if let Some(pointer_y) = ui
+                    .input(|input| input.pointer.interact_pos())
+                    .map(|pos| pos.y)
+                {
+                    if let Some(cur) = visible_ids.iter().position(|id| id == &drag_id) {
+                        if cur > 0 && pointer_y < row_centers[cur - 1] {
+                            visible_ids.swap(cur - 1, cur);
+                            apply_widget_order(&mut state.draft, &visible_ids);
+                        } else if cur + 1 < visible_ids.len() && pointer_y > row_centers[cur + 1] {
+                            visible_ids.swap(cur, cur + 1);
+                            apply_widget_order(&mut state.draft, &visible_ids);
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Writes `visible_ids` to the front of `draft.widget_order` while preserving
+/// the relative order of valid accounts currently hidden from the widget.
+fn apply_widget_order(draft: &mut AppConfig, visible_ids: &[String]) {
+    let valid_ids: std::collections::BTreeSet<&str> = draft
+        .accounts
+        .iter()
+        .map(|account| account.id.as_str())
+        .collect();
+    let mut next = Vec::with_capacity(draft.accounts.len());
+    let mut seen = std::collections::BTreeSet::new();
+    for id in visible_ids {
+        if valid_ids.contains(id.as_str()) && seen.insert(id.clone()) {
+            next.push(id.clone());
+        }
+    }
+    for id in &draft.widget_order {
+        if valid_ids.contains(id.as_str()) && seen.insert(id.clone()) {
+            next.push(id.clone());
+        }
+    }
+    draft.widget_order = next;
 }
 
 /// One account rendered inside a subtle rounded container so rows stay clearly
@@ -1291,4 +1530,49 @@ fn about_card(
             );
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn account(
+        id: &str,
+        platform: &str,
+        show_in_widget: bool,
+    ) -> dsmon_core::config::AccountConfig {
+        dsmon_core::config::AccountConfig {
+            id: id.to_owned(),
+            platform: platform.to_owned(),
+            name: id.to_owned(),
+            billing_day: None,
+            show_in_widget,
+            alert_enabled: true,
+            alert_threshold: 0.0,
+            monthly_budget: 0.0,
+        }
+    }
+
+    #[test]
+    fn apply_widget_order_keeps_hidden_valid_accounts() {
+        let mut draft = AppConfig {
+            accounts: vec![
+                account("a", "deepseek", true),
+                account("b", "opencode_go", false),
+                account("c", "codearts", true),
+            ],
+            widget_order: vec![
+                "a".to_owned(),
+                "b".to_owned(),
+                "deleted".to_owned(),
+                "c".to_owned(),
+            ],
+            ..AppConfig::default()
+        };
+        apply_widget_order(&mut draft, &["c".to_owned(), "a".to_owned()]);
+        assert_eq!(
+            draft.widget_order,
+            vec!["c".to_owned(), "a".to_owned(), "b".to_owned()]
+        );
+    }
 }

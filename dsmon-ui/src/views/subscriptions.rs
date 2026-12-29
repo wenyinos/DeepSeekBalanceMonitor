@@ -182,29 +182,23 @@ pub fn show(
     let today = Local::now().date_naive();
 
     for chunk in configured.chunks(2) {
-        if chunk.len() == 1 {
-            let (meta, account) = chunk[0];
-            if let Some(edited) = plan_card(ui, view, snapshot, state, meta, account, 0.0, today) {
-                billing_day = Some((account.id.clone(), edited));
-            }
-        } else {
-            ui.columns(2, |columns| {
-                for (slot, (meta, account)) in chunk.iter().enumerate() {
-                    if let Some(edited) = plan_card(
-                        &mut columns[slot],
-                        view,
-                        snapshot,
-                        state,
-                        meta,
-                        account,
-                        paired_height,
-                        today,
-                    ) {
-                        billing_day = Some((account.id.clone(), edited));
-                    }
+        let row_height = if chunk.len() == 2 { paired_height } else { 0.0 };
+        ui.columns(2, |columns| {
+            for (slot, (meta, account)) in chunk.iter().enumerate() {
+                if let Some(edited) = plan_card(
+                    &mut columns[slot],
+                    view,
+                    snapshot,
+                    state,
+                    meta,
+                    account,
+                    row_height,
+                    today,
+                ) {
+                    billing_day = Some((account.id.clone(), edited));
                 }
-            });
-        }
+            }
+        });
     }
 
     if refresh {
@@ -412,10 +406,24 @@ fn window_row(
 ) {
     let width = ui.available_width();
     let (row_rect, response) = ui.allocate_exact_size(egui::vec2(width, 18.0), Sense::hover());
-    let has_reset = window.is_some_and(|(_, reset)| reset > 0);
+    let reset_text = window
+        .filter(|(_, reset)| *reset > 0)
+        .map(|(_, reset)| format_reset_seconds(reset));
+    let has_reset = reset_text.is_some();
+    let reset_font = FontId::proportional(10.5);
     let label_w = 58.0_f32;
-    let pct_w = 48.0_f32;
-    let reset_w = if has_reset { 50.0 } else { 0.0 };
+    let pct_w = 50.0_f32;
+    let reset_w = reset_text
+        .as_deref()
+        .map(|text| {
+            ui.painter()
+                .layout_no_wrap(text.to_owned(), reset_font.clone(), palette.text_secondary)
+                .size()
+                .x
+                .ceil()
+                .clamp(44.0, 84.0)
+        })
+        .unwrap_or(0.0);
     let gap = 6.0_f32;
 
     let label_rect = egui::Rect::from_min_max(
@@ -451,7 +459,7 @@ fn window_row(
         palette.text_secondary,
     );
 
-    let (percent, reset_in_sec) = window.unwrap_or((0.0, 0));
+    let (percent, _reset_in_sec) = window.unwrap_or((0.0, 0));
     ui.painter()
         .rect_filled(bar_rect, CornerRadius::same(3), palette.bg_input);
     let fraction = (percent / 100.0).clamp(0.0, 1.0) as f32;
@@ -479,14 +487,14 @@ fn window_row(
         palette.text_primary,
     );
 
-    if has_reset {
+    if let Some(text) = reset_text {
         let reset_rect =
             egui::Rect::from_min_max(egui::pos2(reset_left, row_rect.top()), row_rect.max);
         ui.painter().with_clip_rect(reset_rect).text(
             egui::pos2(reset_rect.right(), row_rect.center().y),
             Align2::RIGHT_CENTER,
-            format_reset_seconds(reset_in_sec),
-            FontId::proportional(10.5),
+            text,
+            reset_font,
             palette.text_secondary,
         );
     }

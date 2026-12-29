@@ -348,10 +348,14 @@ impl Widget {
 }
 
 /// Consecutive accounts of one platform, in payload order.
+/// Only adjacent entries merge so custom widget ordering is preserved.
 fn platform_groups(platforms: &[Platform]) -> Vec<Vec<&Platform>> {
     let mut groups: Vec<Vec<&Platform>> = Vec::new();
     for platform in platforms {
-        if let Some(group) = groups.iter_mut().find(|group| group[0].key == platform.key) {
+        if let Some(group) = groups
+            .last_mut()
+            .filter(|group| group[0].key == platform.key)
+        {
             group.push(platform);
         } else {
             groups.push(vec![platform]);
@@ -453,5 +457,39 @@ mod ewmh {
 mod ewmh {
     pub fn skip_taskbar_and_pager(_frame: &eframe::Frame) -> Result<bool, String> {
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::platform_groups;
+    use dsmon_core::widget_api::Platform;
+
+    fn sample(key: &str, id: &str) -> Platform {
+        Platform {
+            key: key.to_owned(),
+            account_id: id.to_owned(),
+            ..Platform::default()
+        }
+    }
+
+    #[test]
+    fn merges_only_adjacent_same_platform_accounts() {
+        let platforms = vec![
+            sample("codearts", "c1"),
+            sample("codearts", "c2"),
+            sample("deepseek", "d1"),
+            sample("codearts", "c3"),
+        ];
+        let grouped: Vec<Vec<&str>> = platform_groups(&platforms)
+            .into_iter()
+            .map(|group| {
+                group
+                    .into_iter()
+                    .map(|platform| platform.account_id.as_str())
+                    .collect()
+            })
+            .collect();
+        assert_eq!(grouped, vec![vec!["c1", "c2"], vec!["d1"], vec!["c3"]]);
     }
 }

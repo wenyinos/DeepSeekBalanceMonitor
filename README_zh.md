@@ -9,7 +9,8 @@ Windows 与 Linux 桌面应用：常驻系统托盘，替您盯着 DeepSeek 账�
 新增 **Xiaomi MiMo**（按量余额与 Token Plan，`tp-` 脱敏）、**Kimi For Coding**（含独立 `monthly_code`
 窗口）、**StepFun Step Plan** 与 **GLM 按量余额**；修复 GLM `unit` 窗口识别、MiniMax 无周限额假桶与
 媒体模型过滤、Command Code 4 步 `/alpha` 实测接口、OpenCode Go `/inference/go/v1/usage` 回退与 0%
-占位倒计时、DeepSeek 多币种空钱包过滤；OpenRouter 403 自动回退 `/api/v1/key`；全平台统一 1 MiB 限流读取与脱敏。
+占位倒计时、DeepSeek 多币种空钱包过滤；OpenRouter 403 自动回退 `/api/v1/key`；全平台统一 1 MiB 限流读取与脱敏；
+主窗口支持拖动排序桌面小工具卡片，并修复订阅页单数卡片占满整行与倒计时左侧截字。
 
 **2.5.0** 整体优化主窗口布局与配置体验：导航与按钮改用代码绘制的矢量小图标，避免字符缺字出方框；
 设置页改为 3 个分段标签并提供 3 步配置引导与官方控制台直达外链；总览、余额与订阅页减少冗余空白；

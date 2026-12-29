@@ -109,6 +109,7 @@ impl App {
         self.forget_removed_accounts(&previous);
 
         self.config.accounts = self.settings.draft.accounts.clone();
+        self.config.widget_order = self.settings.draft.widget_order.clone();
         self.last_snapshot_revision = u64::MAX;
         if let Err(error) = self.config.save() {
             self.settings.notice = Some(error);

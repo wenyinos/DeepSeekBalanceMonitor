@@ -12,7 +12,9 @@ Plan with `tp-` redaction), **Kimi For Coding** (with independent `monthly_code`
 Step Plan**, and **GLM Balance**; fixes GLM `unit`-based window detection, MiniMax weekly-status
 and media-model filtering, Command Code's 4-step `/alpha` flow, OpenCode Go's `/inference/go/v1/usage`
 fallback and `0%` placeholder resets, and DeepSeek empty-wallet filtering; adds OpenRouter
-`/api/v1/key` fallback on `403`; and enforces bounded 1 MiB reads and token redaction uniformly.
+`/api/v1/key` fallback on `403`; enforces bounded 1 MiB reads and token redaction uniformly;
+adds drag-to-reorder desktop widget cards in Settings; and fixes odd subscription cards spanning
+full width as well as clipped long reset countdowns.
 
 **2.5.0** redesigns the main window for higher density and clearer onboarding: navigation and
 buttons now use crisp painted vector icons instead of missing-glyph characters; Settings moves to

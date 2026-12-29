@@ -213,8 +213,8 @@ pub fn payload(snapshot: &crate::monitor::Snapshot, config: &AppConfig, days: u6
         DEFAULT_DAYS
     };
     let configured = storage::configured_secret_keys().unwrap_or_default();
-    let platforms: Vec<Platform> = crate::accounts::all(config)
-        .filter(|account| account.show_in_widget)
+    let platforms: Vec<Platform> = crate::accounts::widget_accounts(config)
+        .into_iter()
         .filter(|account| catalog::find(&account.platform).is_some_and(|meta| meta.implemented))
         .filter(|account| configured.contains(&account.id))
         .map(|account| platform(snapshot, account, days))
@@ -1326,5 +1326,37 @@ mod tests {
         assert_eq!(platform.service_status, None);
 
         crate::storage::delete_secret("kimi_token_cn").expect("the key is removed");
+    }
+
+    #[test]
+    fn payload_follows_widget_order() {
+        crate::test_support::state_in_a_scratch_directory();
+        let _db = crate::test_support::database_in_turn();
+
+        crate::storage::store_secret("deepseek", "sk-ds-test").expect("ds key");
+        crate::storage::store_secret("opencode_go", "sk-og-test").expect("og key");
+
+        let mut config = config_with("deepseek");
+        config.accounts.push(crate::config::AccountConfig {
+            id: "opencode_go".to_owned(),
+            platform: "opencode_go".to_owned(),
+            name: String::new(),
+            billing_day: None,
+            show_in_widget: true,
+            alert_enabled: true,
+            alert_threshold: 0.0,
+            monthly_budget: 0.0,
+        });
+        config.widget_order = vec!["opencode_go".to_owned(), "deepseek".to_owned()];
+
+        let ids: Vec<String> = payload(&Snapshot::default(), &config, 7)
+            .platforms
+            .into_iter()
+            .map(|platform| platform.account_id)
+            .collect();
+        assert_eq!(ids, vec!["opencode_go", "deepseek"]);
+
+        crate::storage::delete_secret("deepseek").expect("ds key removed");
+        crate::storage::delete_secret("opencode_go").expect("og key removed");
     }
 }

@@ -107,6 +107,30 @@ pub fn all(config: &AppConfig) -> impl Iterator<Item = &AccountConfig> {
     config.accounts.iter()
 }
 
+/// Accounts enabled for the desktop widget, ordered by `config.widget_order`
+/// first and then remaining accounts in configuration order.
+pub fn widget_accounts(config: &AppConfig) -> Vec<&AccountConfig> {
+    let mut ordered = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for id in &config.widget_order {
+        if let Some(account) = config
+            .accounts
+            .iter()
+            .find(|account| account.id == *id && account.show_in_widget)
+        {
+            if seen.insert(account.id.as_str()) {
+                ordered.push(account);
+            }
+        }
+    }
+    for account in &config.accounts {
+        if account.show_in_widget && seen.insert(account.id.as_str()) {
+            ordered.push(account);
+        }
+    }
+    ordered
+}
+
 /// The accounts of one platform, in configuration order.
 pub fn of_platform<'a>(
     config: &'a AppConfig,
@@ -261,5 +285,32 @@ mod tests {
         assert!(ensure(&mut config));
         assert_eq!(config.accounts.len(), 1);
         assert_eq!(config.accounts[0].name, "DeepSeek");
+    }
+
+    #[test]
+    fn widget_accounts_follow_widget_order_and_append_unlisted() {
+        let mut hidden = account("hidden", "kimi_token_cn");
+        hidden.show_in_widget = false;
+        let config = AppConfig {
+            accounts: vec![
+                account("ds", "deepseek"),
+                account("og", "opencode_go"),
+                hidden,
+                account("ca", "codearts"),
+            ],
+            widget_order: vec![
+                "ca".to_owned(),
+                "hidden".to_owned(),
+                "missing".to_owned(),
+                "ds".to_owned(),
+                "ca".to_owned(),
+            ],
+            ..Default::default()
+        };
+        let ids: Vec<&str> = widget_accounts(&config)
+            .into_iter()
+            .map(|account| account.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["ca", "ds", "og"]);
     }
 }

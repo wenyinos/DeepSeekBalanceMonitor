@@ -32,6 +32,9 @@ pub enum Icon {
     ExternalLink,
     Backup,
     Import,
+    Grip,
+    ArrowUp,
+    ArrowDown,
 }
 
 /// Visual emphasis for labeled icon buttons.
@@ -284,6 +287,26 @@ pub fn paint(painter: &egui::Painter, icon: Icon, center: Pos2, size: f32, color
                 stroke,
             ));
         }
+        Icon::Grip => {
+            let radius = (1.1 * s).max(1.0);
+            for x in [-2.2, 2.2] {
+                for y in [-3.8, 0.0, 3.8] {
+                    painter.circle_filled(at(x, y), radius, color);
+                }
+            }
+        }
+        Icon::ArrowUp => {
+            painter.add(egui::epaint::PathShape::line(
+                vec![at(-3.8, 1.8), at(0.0, -2.4), at(3.8, 1.8)],
+                stroke,
+            ));
+        }
+        Icon::ArrowDown => {
+            painter.add(egui::epaint::PathShape::line(
+                vec![at(-3.8, -1.8), at(0.0, 2.4), at(3.8, -1.8)],
+                stroke,
+            ));
+        }
     }
 }
 
@@ -472,6 +495,42 @@ pub fn icon_button(
     };
     ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
     paint(ui.painter(), icon, rect.center(), 13.0, fg);
+
+    if hovered {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    response.on_hover_text(tooltip)
+}
+
+/// Compact square icon button that visually dims and ignores clicks when disabled.
+pub fn mini_icon_button(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    icon: Icon,
+    tooltip: &str,
+    enabled: bool,
+) -> Response {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), sense);
+    let hovered = enabled && response.hovered();
+    let bg = if hovered {
+        palette.bg_hover
+    } else {
+        Color32::TRANSPARENT
+    };
+    let fg = if !enabled {
+        palette.text_secondary.gamma_multiply(0.35)
+    } else if hovered {
+        palette.text_primary
+    } else {
+        palette.text_secondary
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(5), bg);
+    paint(ui.painter(), icon, rect.center(), 12.0, fg);
 
     if hovered {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);

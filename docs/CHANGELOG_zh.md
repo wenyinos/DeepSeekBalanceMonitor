@@ -18,6 +18,9 @@
 - **GLM 按量余额**：新增 `glm_payg_cn` / `glm_payg_global`
   （`open.bigmodel.cn` / `api.z.ai` `/api/biz/account/query-customer-account-report`），优先取
   `availableBalance`，缺失回退 `balance`。
+- **桌面小工具卡片拖动排序**：主窗口设置页「账户与凭据」新增紧凑的「桌面小工具卡片顺序」
+  卡片，支持拖动左侧 6 点把手或点击右侧上下箭头按钮跨类别混排余额与订阅卡片；新增主程序自有
+  配置字段 `widget_order`，桌面小工具改用仅合并**相邻**同平台账户的分组规则，严格保持自定义顺序。
 - **平台目录与双语文案**：平台扩展至 **10 个家族、23 个条目**；主界面与桌面小工具同步新增
   `window_monthly_code` / `widget_win_monthly_code`（月编程 / 编程），`main_window` 与
   `primary_window` 优先级更新为 `total → monthly → monthly_code → weekly → 5h`。
@@ -43,7 +46,9 @@
   或误触发低余额告警；`parse_amount` 过滤 `NaN`/`inf`；`clean_api_key` 同步滤除控制字符。
 - **订阅卡片与统计图**：对所有套餐统一隐藏上游未返回的窗口（不再仅限 CodeArts）；
   `State::reload` 按优先级自动回退到首个有历史记录的窗口，修复无周桶 MiniMax 及双形态
-  StepFun/Kimi 图表空白；剩余积分与单位判定同步覆盖 `mimo_token_plan` 与 `stepfun_plan_*`。
+  StepFun/Kimi 图表空白；剩余积分与单位判定同步覆盖 `mimo_token_plan` 与 `stepfun_plan_*`；
+  单数落单卡片固定占据双列左半栏不再横跨整行；倒计时列按实测像素宽度动态分配，修复
+  `13d 23h 30m` 等长倒计时左侧数字被裁切的问题。
 
 ### 变更
 
