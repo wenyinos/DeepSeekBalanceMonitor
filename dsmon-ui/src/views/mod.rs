@@ -29,14 +29,14 @@ impl View<'_> {
 pub const SUMMARY_CARD_HEIGHT: f32 = 106.0;
 
 /// Height of a plan card's heading row (with inline service status and reset day).
-pub const SUBSCRIPTION_HEADING_HEIGHT: f32 = 34.0;
+pub const SUBSCRIPTION_HEADING_HEIGHT: f32 = 40.0;
 
 /// Height budget for one compact window row inside a plan card (bar row plus
 /// optional pace/credits line and spacing).
 pub const SUBSCRIPTION_WINDOW_HEIGHT: f32 = 38.0;
 
 /// Height reserved for the embedded cycle chart section inside a plan card.
-pub const SUBSCRIPTION_CHART_SECTION_HEIGHT: f32 = 118.0;
+pub const SUBSCRIPTION_CHART_SECTION_HEIGHT: f32 = 124.0;
 
 /// The height every plan card is drawn at: a heading plus one window per row,
 /// counted over the plans on screen.
